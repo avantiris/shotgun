@@ -107,3 +107,38 @@ fn straight_through_a_file_as_an_export_reads_it() {
     eprintln!("{ms:.2} ms per frame, {} seeks", decoder.seeks());
     assert!(decoder.seeks() <= 1, "{} seeks", decoder.seeks());
 }
+
+/// A phone held the other way up records its pictures upside down and
+/// says "turn by 180". The copies made of such a video (the proxy that is
+/// played, the copy at a constant frame rate that is exported) must say
+/// the same, or they play and export upside down (feedback F19.1).
+#[test]
+fn copies_of_a_turned_video_are_turned_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(plain) = make(dir.path(), "plain.mp4", &["-c:v", "libx264", "-pix_fmt", "yuv420p"]) else { return };
+    let turned = dir.path().join("turned.mp4");
+    let tagged = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-display_rotation", "180", "-i"])
+        .arg(&plain)
+        .args(["-c", "copy"])
+        .arg(&turned)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(tagged);
+    let cancel = sg_media::Cancel::new();
+    let rotation = sg_media::derive::rotation_of(&turned, &cancel).unwrap();
+    assert_ne!(rotation, 0);
+    assert_eq!(sg_media::derive::rotation_of(&plain, &cancel), Some(0));
+    let proxy = dir.path().join("proxy.mp4");
+    sg_media::derive::proxy(&turned, &proxy, 4.0, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(sg_media::derive::rotation_of(&proxy, &cancel), Some(rotation));
+    let info = sg_media::probe::probe(&turned, &cancel).unwrap().video.unwrap();
+    assert_eq!(rotation, info.rotation, "ffprobe's count and the asset's agree");
+    let conform = dir.path().join("conform.mp4");
+    sg_media::derive::conform_video(&turned, &conform, &info, 4.0, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(sg_media::derive::rotation_of(&conform, &cancel), Some(rotation));
+    // And a proxy of that copy, as a video with a changing frame rate gets it.
+    let second = dir.path().join("proxy2.mp4");
+    sg_media::derive::proxy(&conform, &second, 4.0, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(sg_media::derive::rotation_of(&second, &cancel), Some(rotation));
+}

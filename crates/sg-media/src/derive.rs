@@ -53,8 +53,37 @@ fn ffmpeg_to(
     }
 }
 
+/// A video decoded on the GPU. Its rotation (a phone held the other way
+/// up) is left to the file that is written: ffmpeg cannot turn pictures
+/// that stay on the GPU, and unless told so it drops the rotation from
+/// the output all the same, which left the copy upside down (feedback
+/// F19.1). With `-noautorotate` the copy is stored as the source is and
+/// carries the same rotation, which is where the players read it.
 fn vaapi_input(cmd: &mut Command, src: &Path) {
+    cmd.arg("-noautorotate");
     cmd.args(["-hwaccel", "vaapi", "-hwaccel_device", VAAPI_DEVICE, "-hwaccel_output_format", "vaapi", "-i"]).arg(src);
+}
+
+/// The rotation a video file asks to be shown with, in degrees clockwise
+/// (0, 90, 180, 270), as [`sg_core::VideoInfo::rotation`] has it; `None`
+/// if the file cannot be read.
+pub fn rotation_of(file: &Path, cancel: &Cancel) -> Option<i32> {
+    let mut probe = Command::new("ffprobe");
+    probe.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream_side_data=rotation",
+        "-of",
+        "csv=p=0",
+    ]);
+    probe.arg(file);
+    let said = crate::tool::run_output(probe, cancel).ok()?;
+    // (No rotation is no line at all. ffprobe counts the other way round.)
+    let degrees = said.lines().find_map(|line| line.trim().trim_end_matches(',').parse::<f64>().ok()).unwrap_or(0.0);
+    Some(((-degrees / 90.0).round() as i32 * 90).rem_euclid(360))
 }
 
 /// One frame as raw RGBA, [`POSTER_W`] x [`POSTER_H`], letterboxed.
@@ -151,7 +180,8 @@ pub fn conform_video(
         Err(ToolError::Failed { stderr, .. }) => {
             log::warn!("GPU conform of {} failed, using software: {stderr}", src.display());
             ffmpeg_to(out, total_secs, cancel, progress, |cmd| {
-                cmd.arg("-i").arg(src).args(["-an", "-vf", &fps]);
+                // (Stored as the source is, with its rotation: as the GPU path does.)
+                cmd.args(["-noautorotate", "-i"]).arg(src).args(["-an", "-vf", &fps]);
                 cmd.args([
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-g", "15", "-bf", "0", "-pix_fmt",
                     "yuv420p",
@@ -385,7 +415,7 @@ pub fn proxy(
         Err(ToolError::Failed { stderr, .. }) => {
             log::warn!("GPU-decoded proxy of {} failed, using software decode: {stderr}", src.display());
             ffmpeg_to(out, total_secs, cancel, progress, |cmd| {
-                cmd.arg("-i").arg(src).args(["-an", "-vf", "scale=-2:540"]).args(ENCODE);
+                cmd.args(["-noautorotate", "-i"]).arg(src).args(["-an", "-vf", "scale=-2:540"]).args(ENCODE);
             })
         }
         other => other,

@@ -35,6 +35,10 @@ not marked are agreed with the user: do not change them without asking.
 - The user works on this desktop while I run things. Automated app and spike
   runs must not take focus, the pointer or the clipboard: follow the "Do not
   disturb the user's desktop" rules in `docs/spikes/README.md`.
+- Every build, test, benchmark and app run goes through
+  `bash scripts/limited.sh <command>` (three cores, 3 GB, no swap; feedback
+  F19.5): `bash scripts/limited.sh nix develop --command bash scripts/check.sh`.
+  A `$` in its arguments is read by systemd: put longer commands in a script file.
 - Keyboard layout is Swiss German (QWERTZ). Bind keys by physical position.
 
 ## Commands

@@ -538,6 +538,24 @@ impl Inner {
                     Err(e) => inner.fail(job, &asset.label, &ToolError::other(format!("{stage} failed: {e}"))),
                 }
             };
+            // Copies of a video that is shown turned (a phone held the other
+            // way up) must be turned as it is. Those made before that was seen
+            // to (feedback F19.1) say nothing or something else: they played
+            // upside down. Such a copy is made again.
+            if video.rotation != 0 && !animated_alpha {
+                let proxy = cache::proxy(&root, id);
+                let stale = |copy: &Path| {
+                    copy.is_file() && derive::rotation_of(copy, &cancel).is_some_and(|turned| turned != video.rotation)
+                };
+                if stale(&conform) {
+                    log::info!("{}: its copies are turned otherwise than it is; making them again", asset.label);
+                    let _ = std::fs::remove_file(&conform);
+                    let _ = std::fs::remove_file(&proxy);
+                } else if stale(&proxy) {
+                    log::info!("{}: its proxy is turned otherwise than it is; making it again", asset.label);
+                    let _ = std::fs::remove_file(&proxy);
+                }
+            }
             if animated_alpha {
                 // Animated pictures are small; the mezzanine doubles as the scrub source.
                 let rate = video.rate;
