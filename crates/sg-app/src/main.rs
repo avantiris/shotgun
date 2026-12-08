@@ -156,6 +156,12 @@ enum UserEvent {
         id: AssetId,
         result: Result<(u8, bool), String>,
     },
+    /// The person was looked for on both sides of a cut, for its push.
+    Push {
+        root: PathBuf,
+        at: (sg_core::SequenceId, sg_core::TrackId, sg_core::ClipId),
+        result: Result<[Option<[f32; 3]>; 2], String>,
+    },
     /// Which models change a clip by a sentence, and the file they are written in.
     AiServices {
         file: String,
@@ -446,6 +452,41 @@ impl App {
                             })
                             .collect();
                         let _ = proxy.send_event(UserEvent::Voice { root, track, style, result, fitted, beside });
+                    });
+                    if spawned.is_err() {
+                        self.pending_jobs -= 1;
+                    }
+                }
+                Command::MeasurePush { root, project, seq, track, clip } => {
+                    self.pending_jobs += 1;
+                    let cancel = sg_media::Cancel::new();
+                    let library = sg_project::library_dir();
+                    let spawned = std::thread::Builder::new().name("sg-analysis".into()).spawn(move || {
+                        // The last picture before the cut and the first after it, as the renderer has them.
+                        let pictures = (|| {
+                            let sequence = project.sequence(seq)?;
+                            let on = sequence.track(track)?;
+                            let cut = on.clips.iter().find(|c| c.id == clip)?.start;
+                            let at = |frame: i64| match sg_render::plan_track(&project, sequence, on, frame)?.source {
+                                sg_render::Source::Asset { asset, frame } => {
+                                    Some((project.assets.get(&asset)?.clone(), frame))
+                                }
+                                sg_render::Source::Title => None,
+                            };
+                            Some([at(cut - 1)?, at(cut)?])
+                        })();
+                        let result = match pictures {
+                            None => Err("there is no picture on both sides of the cut".to_owned()),
+                            Some(pictures) => pictures
+                                .iter()
+                                .map(|(asset, frame)| {
+                                    sg_project::analysis::find_person(&library, &root, asset, *frame, &cancel)
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                                .map(|found| [found[0], found[1]])
+                                .map_err(|e| e.to_string()),
+                        };
+                        let _ = proxy.send_event(UserEvent::Push { root, at: (seq, track, clip), result });
                     });
                     if spawned.is_err() {
                         self.pending_jobs -= 1;
@@ -1514,6 +1555,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Voice { root, track, style, result, fitted, beside } => {
                 self.shell.heard_beside(beside);
                 self.shell.voice_measured(&root, track, style, result, fitted);
+                self.job_done();
+            }
+            UserEvent::Push { root, at, result } => {
+                self.shell.push_measured(&root, at, result);
                 self.job_done();
             }
             UserEvent::Key { root, id, result } => {

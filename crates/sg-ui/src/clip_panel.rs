@@ -39,6 +39,13 @@ pub struct ClipPanel {
     pub recording: bool,
     /// An asset whose stabilised copy should be made; taken by the shell.
     pub stabilise_request: Option<sg_core::AssetId>,
+    /// The clip is to be played in this many frames (a camera move), and
+    /// whether what follows moves up: (track, clip, frames, follow).
+    pub through_request: Option<(sg_core::TrackId, Clip, i64, bool)>,
+    /// What the fields for that stand at.
+    through: Option<(i64, bool)>,
+    /// The person is to be found on both sides of this clip's cut, for its push: (track, clip).
+    pub push_request: Option<(sg_core::TrackId, sg_core::ClipId)>,
     /// The fonts in the project's folder, once they have been listed.
     pub fonts: Option<Vec<String>>,
     /// The fonts that come with the program, listed with the project's.
@@ -149,7 +156,11 @@ impl ClipPanel {
         });
         ui.add_space(4.0);
         if self.transition_tab {
-            let changed = transition_rows(ui, &mut props.transition, target);
+            let mut measure = false;
+            let changed = transition_rows(ui, &mut props.transition, target, &mut measure);
+            if measure {
+                self.push_request = Some((target.track.id, target.clip.id));
+            }
             return self.finish(ui, changed, session, sequence, target, props, error);
         }
         if self.keys_tab {
@@ -344,7 +355,14 @@ impl ClipPanel {
                 );
                 let mut percent = props.speed.0 as f32 * 100.0 / props.speed.1.max(1) as f32;
                 if ui
-                    .add(egui::DragValue::new(&mut percent).speed(1.0).range(5.0..=1600.0).suffix(" %").max_decimals(0))
+                    // (Up to a thousand times: a camera move played in a few frames is a hundred times and more.)
+                    .add(
+                        egui::DragValue::new(&mut percent)
+                            .speed(1.0)
+                            .range(5.0..=100_000.0)
+                            .suffix(" %")
+                            .max_decimals(0),
+                    )
                     .changed()
                 {
                     props.speed = (percent.round().max(1.0) as u32, 100);
@@ -353,6 +371,43 @@ impl ClipPanel {
             });
         }
         if video && props.title.is_none() {
+            ui.horizontal(|ui| {
+                ui.add_sized([84.0, 16.0], egui::Label::new(""));
+                changed |= ui
+                    .checkbox(&mut props.blend, "Blur of motion")
+                    .on_hover_text(
+                        "For a clip that plays faster than it was filmed: each picture is the average of those \
+                         that pass during it, as a camera would have smeared them. Without it a fast clip stutters.",
+                    )
+                    .changed();
+            });
+            // A camera move played in a few frames (feedback F19.6).
+            let (mut frames, mut follow) = self.through.unwrap_or((4, true));
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized(
+                    [84.0, 16.0],
+                    egui::Label::new(RichText::new("Camera move").color(theme::DIM)).halign(egui::Align::LEFT),
+                );
+                let short = target.clip.len > frames;
+                let go = ui.add_enabled(short, egui::Button::new("Play this clip in"));
+                go.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, short, "Play this clip in a few frames")
+                });
+                let tip = "For a clip that shows the camera travelling from one place to the next (cut it out \
+                           with S at both ends first): it then plays in this many frames, blurred by its speed, \
+                           which reads as a switch of angle.";
+                if go.on_hover_text(tip).clicked() {
+                    self.through_request = Some((target.track.id, target.clip, frames, follow));
+                }
+                ui.add(egui::DragValue::new(&mut frames).range(2..=30).speed(0.1).suffix(" frames"));
+                ui.checkbox(&mut follow, "what follows moves up").on_hover_text(
+                    "On: the clips after it move earlier on every track, and nothing is left empty. A song that \
+                     lies under everything stays where it is, so what follows is then earlier against the song. \
+                     Off: the clip sits at the end of where it was, what follows stays in time with the song, \
+                     and the gap before it is yours to fill (another angle).",
+                );
+            });
+            self.through = Some((frames, follow));
             // A factor on the speed that keyframes can change along the clip.
             // The sound of the take is not ramped with it.
             changed |= value_row(ui, "Speed ramp", &mut props.ramp, at, 0.05..=8.0, 0.005, " x");
@@ -636,7 +691,12 @@ fn keyframe_list(
 
 /// The transition on the cut at the start of the clip. Returns whether
 /// anything changed.
-fn transition_rows(ui: &mut egui::Ui, transition: &mut Option<sg_core::Transition>, target: &Target) -> bool {
+fn transition_rows(
+    ui: &mut egui::Ui,
+    transition: &mut Option<sg_core::Transition>,
+    target: &Target,
+    measure: &mut bool,
+) -> bool {
     use sg_core::{Transition, TransitionKind};
     let before = *transition;
     // A transition needs a clip to come from, ending where this one starts.
@@ -652,9 +712,11 @@ fn transition_rows(ui: &mut egui::Ui, transition: &mut Option<sg_core::Transitio
                 (TransitionKind::Black, "Add black (Shift+B)"),
                 (TransitionKind::Slide, "Add slide"),
                 (TransitionKind::Zoom, "Add zoom"),
+                (TransitionKind::Push, "Add push (two cameras)"),
             ] {
                 if ui.add_enabled(follows, egui::Button::new(name)).clicked() {
                     *transition = Some(Transition::of(kind));
+                    *measure = kind == TransitionKind::Push;
                 }
             }
         });
@@ -670,10 +732,12 @@ fn transition_rows(ui: &mut egui::Ui, transition: &mut Option<sg_core::Transitio
             (TransitionKind::Slide, "Slide"),
             (TransitionKind::Zoom, "Zoom"),
             (TransitionKind::Black, "Black"),
+            (TransitionKind::Push, "Push"),
         ] {
             if ui.selectable_label(t.kind == kind, name).clicked() && t.kind != kind {
                 // The numbers that suit the kind; the direction stays.
                 *t = Transition { angle: t.angle, ..Transition::of(kind) };
+                *measure = kind == TransitionKind::Push;
             }
         }
     });
@@ -716,6 +780,50 @@ fn transition_rows(ui: &mut egui::Ui, transition: &mut Option<sg_core::Transitio
                     .on_hover_text("1 fades evenly; larger goes dark sooner and comes back later");
             });
         }
+        if ui.button("Remove transition").clicked() {
+            *transition = None;
+        }
+        return *transition != before;
+    }
+    if t.kind == TransitionKind::Push {
+        // Between two cameras on the same person: where the person is on
+        // each side of the cut is found by a model, on this machine.
+        let found = t.from[2] > 0.0 && t.to[2] > 0.0;
+        ui.label(
+            RichText::new(if found {
+                "The person was found in both pictures: the first is pushed to where they stand in the second."
+            } else {
+                "The person is not found (yet) in both pictures: they go through their middles."
+            })
+            .color(theme::DIM),
+        );
+        let again = ui.button("Find the person again");
+        if again
+            .on_hover_text(
+                "Looks at the last picture before the cut and the first after it. Do this again after moving \
+                 the cut. The first time, a model (15 MB) is fetched.",
+            )
+            .clicked()
+        {
+            *measure = true;
+        }
+        ui.horizontal(|ui| {
+            label(ui, "Further in");
+            ui.add(egui::DragValue::new(&mut t.amount).range(0.0..=2.0).speed(0.01).max_decimals(2)).on_hover_text(
+                "How much closer than the two pictures ask for the camera goes at the cut: 0 only travels from \
+                 the one framing to the other.",
+            );
+        });
+        ui.horizontal(|ui| {
+            label(ui, "Blur");
+            ui.add(egui::DragValue::new(&mut t.blur).range(0.0..=2.0).speed(0.01).max_decimals(2))
+                .on_hover_text("Share of each frame the shutter is open: 0 none, 1 as a camera, 2 stronger");
+        });
+        ui.horizontal(|ui| {
+            label(ui, "Speed-up");
+            ui.add(egui::DragValue::new(&mut t.ease).range(1.0..=6.0).speed(0.02).max_decimals(2))
+                .on_hover_text("1 moves evenly; larger starts gently and is fastest at the cut");
+        });
         if ui.button("Remove transition").clicked() {
             *transition = None;
         }

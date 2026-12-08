@@ -413,6 +413,95 @@ fn a_scenario_is_made_given_a_track_and_a_look_in_the_colour_panel() {
 }
 
 #[test]
+fn a_camera_move_is_played_in_a_few_frames_and_what_follows_moves_up() {
+    let mut harness = editor();
+    place(&mut harness, "first take");
+    // A second clip behind it, to see what happens to what follows.
+    harness.key_press(Key::End);
+    place(&mut harness, "second take");
+    let state = |harness: &Harness<'_, App>, row: usize| -> Vec<(i64, i64, (u32, u32), bool)> {
+        let project = harness.state().shell.session().unwrap().project().clone();
+        let track = &project.sequences[0].tracks[row];
+        track
+            .clips
+            .iter()
+            .map(|c| {
+                let props = track.props_of(c.id);
+                (c.start, c.len, props.map_or((1, 1), |p| p.speed), props.is_some_and(|p| p.blend))
+            })
+            .collect()
+    };
+    let before = (state(&harness, 0), state(&harness, 1));
+    assert_eq!(before.0.len(), 2);
+    let (first_len, second_start) = (before.0[0].1, before.0[1].0);
+    // The first clip is the move: selected, and played in four frames.
+    let on_first = on_timeline(&harness, 20.0, 0);
+    pointer(&mut harness, on_first, egui::PointerButton::Primary);
+    harness.run_steps(2);
+    click(&mut harness, "Play this clip in a few frames");
+    harness.run_steps(3);
+    let (picture, sound) = (state(&harness, 0), state(&harness, 1));
+    // Four frames long, all of what it played before in them, with the blur of motion.
+    assert_eq!((picture[0].0, picture[0].1, picture[0].3), (0, 4, true));
+    assert_eq!(picture[0].2.0 as i64 * 4, first_len * picture[0].2.1 as i64);
+    // What follows has moved up by what was taken out, picture and sound.
+    assert_eq!(picture[1].0, second_start - (first_len - 4));
+    assert_eq!(sound[0].1, 4 * 800, "its sound is as long as it, in samples");
+    assert_eq!(sound[1].0, before.1[1].0 - (first_len - 4) * 800);
+    // One step back.
+    harness.key_press(Key::Z);
+    harness.run_steps(3);
+    assert_eq!((state(&harness, 0), state(&harness, 1)), before);
+    assert_eq!(harness.state().shell.error_shown(), None);
+}
+
+#[test]
+fn a_push_between_two_cameras_asks_where_the_person_is_and_follows_them() {
+    let mut harness = editor();
+    place(&mut harness, "first take");
+    harness.key_press(Key::End);
+    place(&mut harness, "second take");
+    let transition = |harness: &Harness<'_, App>| {
+        let project = harness.state().shell.session().unwrap().project().clone();
+        let track = &project.sequences[0].tracks[0];
+        let clip = track.clips.iter().nth(1).unwrap();
+        (project.sequences[0].id, track.id, clip.id, track.props_of(clip.id).and_then(|p| p.transition))
+    };
+    // The second clip is selected (it was placed last); its cut gets a push.
+    let lanes = harness.get_by_label("Timeline").rect().width() - 120.0;
+    let on_second = on_timeline(&harness, lanes * 0.6, 0);
+    pointer(&mut harness, on_second, egui::PointerButton::Primary);
+    harness.run_steps(2);
+    click(&mut harness, "Transition");
+    click(&mut harness, "Add push (two cameras)");
+    harness.run_steps(2);
+    let (seq, track, clip, set) = transition(&harness);
+    let set = set.expect("the cut has a transition");
+    assert_eq!((set.kind, set.from[2], set.to[2]), (sg_core::TransitionKind::Push, 0.0, 0.0));
+    // The application is asked to find the person on both sides of that cut.
+    let asked = harness
+        .state()
+        .commands
+        .iter()
+        .any(|c| matches!(c, Command::MeasurePush { track: t, clip: c, .. } if *t == track && *c == clip));
+    assert!(asked);
+    assert!(harness.query_by_label_contains("not found (yet)").is_some());
+    // Found: the push takes where they are, and says so.
+    let root = harness.state().root.clone();
+    let found = [Some([-0.2, 0.1, 0.2]), Some([0.1, 0.0, 0.4])];
+    harness.state_mut().shell.push_measured(&root, (seq, track, clip), Ok(found));
+    harness.run_steps(2);
+    let set = transition(&harness).3.unwrap();
+    assert_eq!((set.from, set.to), ([-0.2, 0.1, 0.2], [0.1, 0.0, 0.4]));
+    assert!(harness.query_by_label_contains("the push follows them").is_some());
+    // Nobody in one of them: through the middle, and said so.
+    harness.state_mut().shell.push_measured(&root, (seq, track, clip), Ok([None, Some([0.1, 0.0, 0.4])]));
+    harness.run_steps(2);
+    assert_eq!(transition(&harness).3.unwrap().from[2], 0.0);
+    assert_eq!(harness.state().shell.error_shown(), None);
+}
+
+#[test]
 fn a_track_is_given_a_colour_in_its_menu() {
     let mut harness = editor();
     let colour = |harness: &Harness<'_, App>| {

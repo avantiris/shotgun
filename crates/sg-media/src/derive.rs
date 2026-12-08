@@ -292,6 +292,22 @@ pub fn cut_out(
     }
 }
 
+/// Where the person is in the picture of a video at `secs` (`sg-matte
+/// box`): the middle of the person from the middle of the picture, in
+/// picture widths and heights, and the root of the share of the picture
+/// the person fills. `None`: nobody in it.
+pub fn person_box(model: &Path, src: &Path, secs: f64, cancel: &Cancel) -> Result<Option<[f32; 3]>, ToolError> {
+    let mut cmd = Command::new("sg-matte");
+    cmd.arg("box").arg(model).arg(src).arg(format!("{secs:.6}")).arg("4");
+    let said = crate::tool::run_output(cmd, cancel)?;
+    let line = said.lines().find_map(|line| line.strip_prefix("box ")).unwrap_or("none");
+    let numbers: Vec<f32> = line.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    Ok(match numbers[..] {
+        [x, y, size] if size > 0.0 => Some([x, y, size]),
+        _ => None,
+    })
+}
+
 /// A part of a video with its sky transparent (`sg-sky`: a model marks
 /// the sky; docs/spikes/s9-sky.md). `frames` from `from_secs` on.
 pub fn sky(

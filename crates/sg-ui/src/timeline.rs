@@ -438,6 +438,10 @@ fn sequence_end(sequence: &Sequence) -> i64 {
     sequence.tracks.iter().map(|t| Lane::of(t, sequence).frame(t.clips.end())).max().unwrap_or(0)
 }
 
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
 /// The colours a track can be given in its menu.
 const TRACK_COLOURS: [(&str, [u8; 3]); 9] = [
     ("Red", [222, 92, 92]),
@@ -532,6 +536,78 @@ impl Timeline {
                     track: member.track,
                     clip: member.id,
                     props: Some(Box::new(props)),
+                });
+            }
+        }
+        session.apply(Op::Batch(ops), None)
+    }
+
+    /// A camera move played in a few frames (feedback F19.6): the clip,
+    /// which shows the camera travelling from one place to the next, is
+    /// made `frames` long and plays all it played before in that time,
+    /// with the blur of motion. Its sound, if it lies beside it, goes
+    /// along. With `follow` what comes after moves up on every track (a
+    /// song that lies under all of it as one clip stays, so what follows
+    /// is then earlier against the song); without, the clip sits at the
+    /// end of where it was and a gap opens before it. One undo step.
+    pub(crate) fn speed_through(
+        session: &mut Session,
+        sequence: &Sequence,
+        track: &Track,
+        clip: Clip,
+        frames: i64,
+        follow: bool,
+    ) -> Result<(), sg_core::OpError> {
+        let frames = frames.max(1);
+        if track.kind != TrackKind::Video || frames >= clip.len {
+            return Ok(());
+        }
+        let seq = sequence.id;
+        let removed = clip.len - frames;
+        let mut ops = Vec::new();
+        let mut done: Vec<TrackId> = Vec::new();
+        // The picture, and the sound of the same take on other tracks.
+        let mut members = vec![(Arc::new(Track::clone(track)), clip)];
+        for partner in Timeline::partners(sequence, track, &clip) {
+            if let Some(other) = sequence.tracks.iter().find(|t| t.id == partner.track)
+                && let Some(found) = other.clips.get(partner.start)
+            {
+                members.push((other.clone(), found));
+            }
+        }
+        for (on, member) in &members {
+            let lane = Lane::of(on, sequence);
+            let mut props = on.props_of(member.id).map(|p| ClipProps::clone(p)).unwrap_or_default();
+            // All of the source it played, in the new length (as a fraction in lowest terms).
+            let played = props.source_offset(member.len).max(1);
+            let length = lane.units(frames).max(1);
+            let common = gcd(played as u64, length as u64).max(1);
+            props.speed = ((played as u64 / common).min(u32::MAX as u64) as u32, (length as u64 / common) as u32);
+            props.ramp = sg_core::Param::constant(1.0);
+            props.blend = on.kind == TrackKind::Video;
+            (props.fade_in, props.fade_out) = (0, 0);
+            let start = if follow { member.start } else { member.end() - length };
+            ops.push(Op::SetClip {
+                seq,
+                track: on.id,
+                start: member.start,
+                clip: Clip { start, len: length, ..*member },
+            });
+            ops.push(Op::SetClipProps { seq, track: on.id, clip: member.id, props: Some(Box::new(props)) });
+            if follow {
+                ops.push(Op::ShiftFrom { seq, track: on.id, from: member.end(), delta: -(member.len - length) });
+            }
+            done.push(on.id);
+        }
+        if follow {
+            // The other tracks follow, so that what comes after stays together.
+            for other in sequence.tracks.iter().filter(|t| !done.contains(&t.id)) {
+                let lane = Lane::of(other, sequence);
+                ops.push(Op::ShiftFrom {
+                    seq,
+                    track: other.id,
+                    from: lane.units(clip.end()),
+                    delta: -lane.units(removed),
                 });
             }
         }

@@ -247,6 +247,13 @@ pub struct ClipProps {
     /// Show the stabilised copy of the asset (made on first use).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stabilise: bool,
+    /// Blur of motion for a clip that plays faster than it was filmed
+    /// (feedback F19.6): each picture is the average of the source
+    /// pictures that pass during it, as a camera's open shutter would
+    /// have smeared them. Without it a fast clip shows single sharp
+    /// pictures and stutters.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blend: bool,
     /// How the picture arrives from the clip before it on the track.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
@@ -279,6 +286,7 @@ impl Default for ClipProps {
             title: None,
             transition: None,
             stabilise: false,
+            blend: false,
             exposure: 0.0,
             warmth: 0.0,
             group: 0,
@@ -432,6 +440,15 @@ pub enum TransitionKind {
     /// share of the time spent fading instead (1: a dip to black with no
     /// full black but at the cut). Nothing moves.
     Black,
+    /// Between two fixed cameras on the same person (feedback F19.6): the
+    /// outgoing picture is pushed and enlarged towards where the person
+    /// stands, and how large, in the incoming one; at the cut both show
+    /// the person in the same place at the same size, and the incoming
+    /// picture settles from there. It imitates a camera that travelled
+    /// from one place to the other. Where the person is in each picture
+    /// is measured ([`Transition::from`], [`Transition::to`]); until it
+    /// is, the pictures go through their middles.
+    Push,
 }
 
 /// A transition on the cut at the start of a clip, centred on the cut.
@@ -452,11 +469,27 @@ pub struct Transition {
     pub amount: f32,
     /// Shape of the speed-up: 1 is even, larger starts slower and ends faster.
     pub ease: f32,
+    /// A push: where the person is in the last outgoing picture and in the
+    /// first incoming one. The middle of the person from the middle of
+    /// the frame, in frame widths and heights (right and down positive),
+    /// and the person's size (the root of the share of the picture they
+    /// fill). A size of 0: not measured.
+    pub from: [f32; 3],
+    pub to: [f32; 3],
 }
 
 impl Default for Transition {
     fn default() -> Transition {
-        Transition { kind: TransitionKind::Whip, frames: 4, angle: 0.0, blur: 1.0, amount: 1.5, ease: 2.5 }
+        Transition {
+            kind: TransitionKind::Whip,
+            frames: 4,
+            angle: 0.0,
+            blur: 1.0,
+            amount: 1.5,
+            ease: 2.5,
+            from: [0.0; 3],
+            to: [0.0; 3],
+        }
     }
 }
 
@@ -488,6 +521,16 @@ impl Transition {
             blur: finite(self.blur, 0.0, 2.0, 1.0),
             amount: finite(self.amount, 0.0, 4.0, 1.5),
             ease: finite(self.ease, 1.0, 6.0, 2.5),
+            from: [
+                finite(self.from[0], -1.0, 1.0, 0.0),
+                finite(self.from[1], -1.0, 1.0, 0.0),
+                finite(self.from[2], 0.0, 1.0, 0.0),
+            ],
+            to: [
+                finite(self.to[0], -1.0, 1.0, 0.0),
+                finite(self.to[1], -1.0, 1.0, 0.0),
+                finite(self.to[2], 0.0, 1.0, 0.0),
+            ],
         }
     }
 
@@ -499,6 +542,9 @@ impl Transition {
                 Transition { kind, frames: 8, blur: 0.0, amount: 1.0, ease: 2.0, ..Transition::default() }
             }
             TransitionKind::Zoom => Transition { kind, amount: 0.6, ..Transition::default() },
+            // Six frames, and a little further in than the two pictures ask for:
+            // two cameras that frame the person alike still give a move.
+            TransitionKind::Push => Transition { kind, frames: 6, amount: 0.25, ease: 2.0, ..Transition::default() },
             // Hard: six frames of black, three on each side of the cut.
             TransitionKind::Black => {
                 Transition { kind, frames: 6, blur: 0.0, amount: 0.0, ease: 1.5, ..Transition::default() }
@@ -550,6 +596,31 @@ impl Transition {
                 }
             }
             TransitionKind::Black => Shift::REST,
+            TransitionKind::Push => {
+                // How far the camera has come from the one place to the other:
+                // ever faster up to the cut (half way), ever slower after it.
+                let way = if incoming {
+                    1.0 - 0.5 * (2.0 - 2.0 * p).powf(self.ease)
+                } else {
+                    0.5 * (2.0 * p).powf(self.ease)
+                };
+                let measured = self.from[2] > 0.0 && self.to[2] > 0.0;
+                // How much larger the person is in the incoming picture (no more
+                // than three times: beyond that a picture is only blur and mirror).
+                let larger = if measured { (self.to[2] / self.from[2]).clamp(1.0 / 3.0, 3.0) } else { 1.0 };
+                let (a, b) = if measured {
+                    ([self.from[0], self.from[1]], [self.to[0], self.to[1]])
+                } else {
+                    ([0.0; 2], [0.0; 2])
+                };
+                // Where the person is shown at this instant, and how large (against the outgoing picture).
+                let at = [a[0] + (b[0] - a[0]) * way, a[1] + (b[1] - a[1]) * way];
+                // (Further in around the cut, by `amount`, the same for both pictures.)
+                let size = larger.powf(way) * (1.0 + self.amount * (1.0 - (2.0 * way - 1.0).abs()));
+                let (zoom, anchor) = if incoming { (size / larger, b) } else { (size, a) };
+                // The picture enlarged about its middle and moved so that the person lands at `at`.
+                Shift { x: at[0] - zoom * anchor[0], y: at[1] - zoom * anchor[1], zoom }
+            }
             TransitionKind::Slide => {
                 // One frame width or height of travel, eased at both ends.
                 let eased =
@@ -563,6 +634,35 @@ impl Transition {
 #[cfg(test)]
 mod transition_tests {
     use super::*;
+
+    #[test]
+    fn a_push_shows_the_person_in_the_same_place_at_the_same_size_on_both_sides_of_the_cut() {
+        // The person: left and small in the outgoing picture, right of the middle and twice as large in the incoming.
+        let push = Transition { from: [-0.2, 0.1, 0.2], to: [0.1, -0.05, 0.4], ..Transition::of(TransitionKind::Push) };
+        // Where a point of a picture is shown: enlarged about the middle, then moved.
+        let shown = |shift: Shift, point: [f32; 2]| [shift.zoom * point[0] + shift.x, shift.zoom * point[1] + shift.y];
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5;
+        // At rest at both ends.
+        assert_eq!(push.shift(0.0, false), Shift::REST);
+        let end = push.shift(1.0, true);
+        assert!((end.zoom - 1.0).abs() < 1e-6 && end.x.abs() < 1e-6 && end.y.abs() < 1e-6, "{end:?}");
+        // At the cut: the person at the same place, the same size, in both pictures.
+        let (out, into) = (push.shift(0.5, false), push.shift(0.5, true));
+        let (person_out, person_in) = (shown(out, [-0.2, 0.1]), shown(into, [0.1, -0.05]));
+        assert!(near(person_out, person_in), "{person_out:?} {person_in:?}");
+        assert!(near(person_out, [-0.05, 0.025]), "half way between the two places");
+        assert!((out.zoom * 0.2 - into.zoom * 0.4).abs() < 1e-5, "the same size");
+        // On the way there the person moves steadily from the one place towards the other.
+        let quarter = shown(push.shift(0.25, false), [-0.2, 0.1]);
+        assert!(quarter[0] > -0.2 && quarter[0] < person_out[0]);
+        // Not measured: through the middle of both, enlarged alike at the cut.
+        let blind = Transition::of(TransitionKind::Push);
+        let (out, into) = (blind.shift(0.5, false), blind.shift(0.5, true));
+        assert!(out.zoom > 1.2 && (out.zoom - into.zoom).abs() < 1e-6 && out.x == 0.0 && into.y == 0.0);
+        // A camera ten times closer is not followed all the way.
+        let far = Transition { from: [0.0, 0.0, 0.05], to: [0.0, 0.0, 0.9], ..blind };
+        assert!(far.shift(0.5, false).zoom < 2.5);
+    }
 
     #[test]
     fn a_dip_to_black_is_dark_at_the_cut_and_moves_nothing() {

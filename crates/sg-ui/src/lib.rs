@@ -183,6 +183,16 @@ pub enum Command {
         span: i64,
         rate: sg_core::Rate,
     },
+    /// Find the person on both sides of the cut at the start of `clip`, for
+    /// its push; answered with [`Shell::push_measured`]. `project`: as it
+    /// was when asked (which pictures lie at the cut is read from it).
+    MeasurePush {
+        root: PathBuf,
+        project: Arc<sg_core::Project>,
+        seq: sg_core::SequenceId,
+        track: sg_core::TrackId,
+        clip: sg_core::ClipId,
+    },
     /// Read which models change a clip by a sentence (the file of this
     /// machine); answered with [`Shell::ai_services_loaded`].
     LoadAiServices,
@@ -401,6 +411,10 @@ pub enum DevStep {
     FindKey,
     /// Put a built-in look on a scenario for the first video track.
     Preset(String),
+    /// A push on the cut at the start of the selected clip.
+    Push,
+    /// The selected clip played in this many frames.
+    Through(i64),
     /// Make the selected clip's sky transparent.
     Sky,
     /// Change the selected clip by a sentence: `<service's name>:<sentence>`.
@@ -639,6 +653,22 @@ impl Shell {
                 }
                 if let Some(path) = self.editor.clip_panel.font_import.take() {
                     commands.push(Command::ImportFont { root: root.clone(), path });
+                }
+                if let Some((track, clip, frames, follow)) = self.editor.clip_panel.through_request.take() {
+                    let project = session.project().clone();
+                    if let Some(sequence) = project.sequences.first()
+                        && let Some(on) = sequence.track(track)
+                        && let Err(e) =
+                            crate::timeline::Timeline::speed_through(session, sequence, on, clip, frames, follow)
+                    {
+                        self.error = Some(e.to_string());
+                    }
+                }
+                if let Some((track, clip)) = self.editor.clip_panel.push_request.take()
+                    && let Some(seq) = session.project().sequences.first().map(|s| s.id)
+                {
+                    let project = session.project().clone();
+                    commands.push(Command::MeasurePush { root: root.clone(), project, seq, track, clip });
                 }
                 if std::mem::take(&mut self.editor.clip_panel.fonts_request) {
                     commands.push(Command::LoadFonts { root: root.clone() });
@@ -1322,6 +1352,39 @@ impl Shell {
                 }
             }
             DevStep::Look(what) => self.script_look(&what),
+            DevStep::Through(frames) => {
+                let chosen = self.session.as_ref().and_then(|session| {
+                    let sequence = session.project().sequences.first()?.clone();
+                    let (track, clip) = self.editor.timeline.selected_picture(&sequence)?;
+                    Some((track.id, clip))
+                });
+                match chosen {
+                    Some((track, clip)) => self.editor.clip_panel.through_request = Some((track, clip, frames, true)),
+                    None => self.error = Some("through: no clip of a video is selected".to_owned()),
+                }
+            }
+            DevStep::Push => {
+                let done = (|| {
+                    let session = self.session.as_mut()?;
+                    let project = session.project().clone();
+                    let sequence = project.sequences.first()?;
+                    let (track, clip) = self.editor.timeline.selected_picture(sequence)?;
+                    let mut props = track.props_of(clip.id).map(|p| sg_core::ClipProps::clone(p)).unwrap_or_default();
+                    props.transition = Some(sg_core::Transition::of(sg_core::TransitionKind::Push));
+                    let op = Op::SetClipProps {
+                        seq: sequence.id,
+                        track: track.id,
+                        clip: clip.id,
+                        props: Some(Box::new(props)),
+                    };
+                    session.apply(op, None).ok()?;
+                    self.editor.clip_panel.push_request = Some((track.id, clip.id));
+                    Some(())
+                })();
+                if done.is_none() {
+                    self.error = Some("push: no clip of a video is selected".to_owned());
+                }
+            }
             DevStep::Preset(name) => {
                 let look = sg_core::built_in_looks().into_iter().find(|(known, _)| known.eq_ignore_ascii_case(&name));
                 let done = (|| {
@@ -3092,6 +3155,47 @@ impl Shell {
     /// A part could not be made anew: nothing waits for it any more.
     pub fn part_failed(&mut self, name: &str) {
         self.parts.retain(|pending| pending.name != name);
+    }
+
+    /// The person was looked for on both sides of a clip's cut: its push
+    /// takes where they are (one undo step), if the clip still has one.
+    pub fn push_measured(
+        &mut self,
+        root: &std::path::Path,
+        (seq, track, clip): (sg_core::SequenceId, sg_core::TrackId, sg_core::ClipId),
+        result: Result<[Option<[f32; 3]>; 2], String>,
+    ) {
+        let Some(session) = self.session.as_mut().filter(|s| s.root == root) else { return };
+        let project = session.project().clone();
+        let props = project.sequence(seq).and_then(|s| s.track(track)).and_then(|t| t.props_of(clip).cloned());
+        let Some(mut props) = props.map(|props| sg_core::ClipProps::clone(&props)) else { return };
+        let Some(transition) = props.transition.as_mut().filter(|t| t.kind == sg_core::TransitionKind::Push) else {
+            return;
+        };
+        match result {
+            Ok([Some(from), Some(to)]) => {
+                (transition.from, transition.to) = (from, to);
+                session.notice = Some("The person was found in both pictures: the push follows them.".to_owned());
+            }
+            Ok(found) => {
+                (transition.from, transition.to) = ([0.0; 3], [0.0; 3]);
+                let which = match found {
+                    [None, None] => "either picture",
+                    [None, _] => "the picture before the cut",
+                    _ => "the picture after the cut",
+                };
+                session.notice =
+                    Some(format!("No person was found in {which}: the push goes through the middle of both pictures."));
+            }
+            Err(e) => {
+                self.error = Some(format!("The person could not be looked for: {e}"));
+                return;
+            }
+        }
+        let op = Op::SetClipProps { seq, track, clip, props: Some(Box::new(props)) };
+        if let Err(e) = session.apply(op, None) {
+            self.error = Some(e.to_string());
+        }
     }
 
     /// The key of an asset's music was found (or not): the piano roll

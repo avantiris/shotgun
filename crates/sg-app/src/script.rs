@@ -93,6 +93,10 @@ fn parse_step(text: &str) -> anyhow::Result<Step> {
         "look" => Step::Dev(DevStep::Look(need()?)),
         // preset:<name of a built-in look>: on a scenario for the first video track (made if there is none).
         "preset" => Step::Dev(DevStep::Preset(need()?)),
+        // push: a push (two cameras) on the cut at the start of the selected clip, and the person looked for.
+        "push" => Step::Dev(DevStep::Push),
+        // through:<frames>: the selected clip, a camera move, played in that many frames.
+        "through" => Step::Dev(DevStep::Through(need()?.parse()?)),
         "hero" => Step::Dev(DevStep::Hero),
         "lut" => Step::Dev(DevStep::Lut(need()?)),
         "transition" => Step::Dev(DevStep::Act(Action::Transition)),

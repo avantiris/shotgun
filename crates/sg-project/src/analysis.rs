@@ -388,6 +388,30 @@ pub fn remove_sky(
     Ok(out)
 }
 
+/// Where the person is in frame `frame` (of the asset's own) of a video
+/// asset: see [`sg_media::derive::person_box`]. For the push between two
+/// cameras (feedback F19.6). `library`: where the model is kept.
+pub fn find_person(
+    library: &Path,
+    root: &Path,
+    asset: &sg_core::Asset,
+    frame: i64,
+    cancel: &Cancel,
+) -> Result<Option<[f32; 3]>, ToolError> {
+    let video = asset.video.as_ref().ok_or_else(|| ToolError::other("it is not a video"))?;
+    let model = matte_model(library, cancel)?;
+    let conform = cache::conform(root, asset.id, false);
+    let source = if conform.is_file() { conform } else { root.join(&asset.file) };
+    // (The middle of the frame's time: the frame itself, whatever the rounding.)
+    let seconds = (frame.max(0) as f64 + 0.5) * video.rate.den() as f64 / video.rate.num() as f64;
+    sg_media::derive::person_box(&model, &source, seconds, cancel).map_err(|e| match e {
+        ToolError::Spawn { .. } => ToolError::other(format!(
+            "{e}. The tool comes with the program: start Shotgun again from a new `nix develop` shell, or use the packaged program"
+        )),
+        other => other,
+    })
+}
+
 /// Cuts the person out of a video asset (feedback N2.5): writes the
 /// picture with a transparent background as a WebM into the project's
 /// cache and returns where it is, to be imported like any other file.

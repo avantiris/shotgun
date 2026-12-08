@@ -35,6 +35,12 @@ pub struct PlanLayer {
     pub frame: i64,
     /// Movement during this frame, when it lies inside a transition.
     pub motion: Option<Motion>,
+    /// How many pictures of the asset pass during this frame, for a clip
+    /// that blends them ([`ClipProps::blend`]); 1 otherwise.
+    pub passing: i64,
+    /// The share of this layer in what lies under it, on top of its
+    /// opacity: 1 but for the pictures blended into one frame.
+    pub share: f32,
 }
 
 impl PlanLayer {
@@ -54,7 +60,9 @@ impl PlanLayer {
             size,
             rotation,
             // The fades of a clip fade its picture as they fade its sound.
-            opacity: props.opacity.at(self.at) * ClipProps::fade_gain(self.at, self.len, props.fade_in, props.fade_out),
+            opacity: props.opacity.at(self.at)
+                * ClipProps::fade_gain(self.at, self.len, props.fade_in, props.fade_out)
+                * self.share,
             x: props.x.at(self.at),
             y: props.y.at(self.at),
             scale: props.scale.at(self.at),
@@ -108,7 +116,38 @@ pub fn plan(project: &Project, sequence: &Sequence, frame: i64) -> Vec<PlanLayer
     for track in sequence.tracks.iter().rev().filter(|t| t.kind == TrackKind::Video && !t.mix.hidden) {
         plan_transitions(project, sequence, track, frame, &mut layers);
     }
-    layers
+    blended(layers)
+}
+
+/// The most pictures that are averaged into one frame.
+pub const BLEND_MOST: i64 = 8;
+
+/// A layer whose clip blends the pictures that pass during a frame is
+/// drawn as several, one for each of up to [`BLEND_MOST`] of them, spread
+/// evenly: the first as it is, the second over it at a half, the third at
+/// a third, and so on, which leaves each with the same share. (Exact for
+/// an opaque picture; one that is partly transparent is blended a little
+/// more with what lies under it.)
+fn blended(layers: Vec<PlanLayer>) -> Vec<PlanLayer> {
+    if layers.iter().all(|layer| layer.passing <= 1) {
+        return layers;
+    }
+    let mut out = Vec::with_capacity(layers.len() + BLEND_MOST as usize);
+    for layer in layers {
+        let Source::Asset { asset, frame } = layer.source else {
+            out.push(layer);
+            continue;
+        };
+        let count = layer.passing.clamp(1, BLEND_MOST);
+        for nth in 0..count {
+            out.push(PlanLayer {
+                source: Source::Asset { asset, frame: frame + nth * layer.passing / count },
+                share: 1.0 / (nth + 1) as f32,
+                ..layer.clone()
+            });
+        }
+    }
+    out
 }
 
 /// What one video track shows at `frame` as a plain picture, hidden or
@@ -143,19 +182,23 @@ fn layer(
             frame,
             len: clip.len,
             transfer: Transfer::Sdr,
+            passing: 1,
+            share: 1.0,
         });
     }
     let video = project.assets.get(&clip.asset).and_then(|a| a.video.as_ref())?;
-    let source_frame = if video.is_still() {
-        0
-    } else {
-        // Position in the source in sequence frames (speed applied),
-        // converted to the asset's rate: floor(n * asset_rate / sequence_rate).
+    // Position in the source in sequence frames (speed applied),
+    // converted to the asset's rate: floor(n * asset_rate / sequence_rate).
+    let source_at = |elapsed: i64| {
         let n = (clip.src_in + props.as_ref().map_or(elapsed, |p| p.source_offset(elapsed))) as i128;
         let num = n * video.rate.num() as i128 * sequence.rate.den() as i128;
         let den = video.rate.den() as i128 * sequence.rate.num() as i128;
         (num.div_euclid(den) as i64).clamp(0, video.frames - 1)
     };
+    let source_frame = if video.is_still() { 0 } else { source_at(elapsed) };
+    // A fast clip that blends: the pictures from this frame's up to the next one's.
+    let blends = !video.is_still() && props.as_ref().is_some_and(|p| p.blend);
+    let passing = if blends { (source_at(elapsed + 1) - source_frame).max(1) } else { 1 };
     // The scenario's match and look, then the clip's own trim on top of the match.
     let mut grade = project.grade_for(track.id, clip.asset);
     if let Some(trim) = props.as_ref().and_then(|p| p.trim_gain()) {
@@ -172,6 +215,8 @@ fn layer(
         motion,
         grade,
         frame,
+        passing,
+        share: 1.0,
         len: clip.len,
         transfer: Transfer::of(video.color_transfer.as_deref()),
     })
@@ -331,6 +376,45 @@ mod tests {
                 Source::Title => (0, 0),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_fast_clip_that_blends_shows_the_pictures_it_passes_in_equal_shares() {
+        let plain = cut(None);
+        let seq = plain.sequences[0].id;
+        // The second clip (from frame 100, source from 50) twelve times as fast, blending.
+        let clip = plain.sequences[0].tracks[0].clips.at(100).unwrap();
+        let fast = ClipProps { speed: (12, 1), blend: true, ..ClipProps::default() };
+        let op = Op::SetClipProps { seq, track: TRACK, clip: clip.id, props: Some(Box::new(fast.clone())) };
+        let (blending, _) = apply(&plain, &op).unwrap();
+        // Frame 102 covers the source pictures 74 to 85: eight of them, evenly spread.
+        let layers = plan(&blending, &blending.sequences[0], 102);
+        let frames: Vec<i64> = sources(&blending, 102).iter().map(|(_, frame)| *frame).collect();
+        assert_eq!(frames, [74, 75, 77, 78, 80, 81, 83, 84]);
+        // Stacked at 1, 1/2, 1/3, ...: each ends with an eighth.
+        let shares: Vec<f32> = layers.iter().map(|l| l.share).collect();
+        assert_eq!(shares, (1..=8).map(|n| 1.0 / n as f32).collect::<Vec<_>>());
+        let mut left = 1.0f32;
+        let ends_with: Vec<f32> = shares
+            .iter()
+            .rev()
+            .map(|share| {
+                let mine = share * left;
+                left *= 1.0 - share;
+                mine
+            })
+            .collect();
+        assert!(ends_with.iter().all(|share| (share - 0.125).abs() < 1e-6), "{ends_with:?}");
+        // The first clip is as it was: one picture, whole.
+        assert_eq!(plan(&blending, &blending.sequences[0], 50).iter().map(|l| l.share).collect::<Vec<_>>(), [1.0]);
+        // Without the blur the fast clip shows one sharp picture per frame.
+        let sharp = ClipProps { blend: false, ..fast };
+        let op = Op::SetClipProps { seq, track: TRACK, clip: clip.id, props: Some(Box::new(sharp)) };
+        let (stutter, _) = apply(&plain, &op).unwrap();
+        assert_eq!(sources(&stutter, 102), [(2, 74)]);
+        // At the source's end there is nothing more to pass: one picture.
+        let slow_end = plan(&blending, &blending.sequences[0], 130);
+        assert!(slow_end.iter().all(|l| matches!(l.source, Source::Asset { frame, .. } if frame <= 299)));
     }
 
     #[test]

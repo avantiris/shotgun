@@ -118,6 +118,40 @@ shows on everything at once. The details are `PROPOSED`.
   looks" in the Film look module) stay as they were.
 
 
+## Changing angle: two effects (feedback F19.2, F19.6, 2026-12-08)
+
+Agreed in F19.6: both are built, as two separate effects. How each
+works is `PROPOSED`.
+
+How the videos he means do it (one was looked at frame by frame): the
+camera really travels from one place to the next while filming, and
+that stretch is played ten to twenty times faster.
+
+- **A camera move in a few frames** (Clip panel, "Camera move": "Play
+  this clip in N frames"). For footage with the move in it: the move is
+  cut out as a clip of its own, and is then N frames long and plays all
+  it played before, with "Blur of motion" on: each picture is the
+  average of up to eight of the source pictures that pass during it
+  (`ClipProps::blend`; the plan draws them as layers at 1, 1/2, 1/3, ...,
+  which is their mean, in preview and export alike). Its sound goes
+  along. "What follows moves up" (on by default) moves later clips
+  earlier on every track; a song lying under everything as one clip
+  stays, so what follows is then earlier against the song. Off: the
+  clip sits at the end of where it was and a gap opens before it, to be
+  filled with another angle. "Blur of motion" is also a switch of its
+  own for any fast clip.
+- **A push between two fixed cameras** (transition kind "Push"). Two
+  fixed cameras have no pictures in between. The outgoing picture is
+  moved and enlarged so that the person travels towards where they
+  stand, and how large, in the incoming picture; at the cut both show
+  the person at the same place and size; the incoming picture settles
+  from there. One picture per frame, blurred by its movement, as the
+  whip. Where the person is comes from the matting model (one picture
+  on each side of the cut, on this machine, a few seconds), asked for
+  when the push is put on the cut and again with "Find the person
+  again" after the cut was moved. Nobody found: through the middle of
+  both pictures. It imitates a move and reads as an effect.
+
 ## Whip-pan transition
 
 Placed on a cut between two clips that have handles (spare frames past the cut).
