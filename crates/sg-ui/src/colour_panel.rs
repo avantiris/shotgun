@@ -70,12 +70,11 @@ impl ColourPanel {
         if project.scenarios.is_empty() {
             ui.label(
                 RichText::new(
-                    "No scenarios yet. A scenario is a group of takes that should look like one place and time: \
-                     right click on an asset or a clip and choose Scenario.",
+                    "A scenario is a look for a group of pictures: make one, say which tracks it is for, and \
+                     choose a look to begin from. Every clip on those tracks then has it, at once.",
                 )
                 .color(theme::DIM),
             );
-            return;
         }
         ui.horizontal_wrapped(|ui| {
             for scenario in project.scenarios.values() {
@@ -84,8 +83,52 @@ impl ColourPanel {
                     self.current = Some(scenario.id);
                 }
             }
+            if ui.button("New scenario").on_hover_text("A new, empty scenario").clicked() {
+                match session.add_scenario() {
+                    Ok(id) => self.current = Some(id),
+                    Err(e) => *error = Some(e.to_string()),
+                }
+            }
         });
         let Some(scenario) = self.shown(&project).and_then(|id| project.scenarios.get(&id)) else { return };
+        // The tracks it is for (feedback F19.4): a switch for each video track.
+        // (Applied at once, and by itself: it may take the track from another scenario.)
+        let tracks: Vec<_> = project
+            .sequences
+            .first()
+            .map(|sequence| sequence.tracks.iter().filter(|t| t.kind == sg_core::TrackKind::Video).cloned().collect())
+            .unwrap_or_default();
+        let mut switched = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("For the tracks").color(theme::DIM));
+            for track in &tracks {
+                let on = scenario.tracks.contains(&track.id);
+                let button = ui.selectable_label(on, &track.name);
+                button.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        true,
+                        on,
+                        format!("Scenario for track {}", track.name),
+                    )
+                });
+                let tip = "Every clip on this track has this scenario's look, whatever it shows. A track has one \
+                           scenario at most.";
+                if button.on_hover_text(tip).clicked() {
+                    switched = Some((track.id, (!on).then_some(scenario.id)));
+                }
+            }
+        });
+        if let Some((track, to)) = switched {
+            if let Err(e) = session.assign_track_scenario(track, to) {
+                *error = Some(e.to_string());
+            }
+            return;
+        }
+        if scenario.tracks.is_empty() && scenario.members.is_empty() {
+            let said = "It is for nothing yet: switch a track on above (or right click a clip, Scenario).";
+            ui.label(RichText::new(said).color(theme::DIM));
+        }
         let mut edited = Scenario::clone(scenario);
         let mut remove = false;
         let label = |ui: &mut egui::Ui, text: &str| {
@@ -97,6 +140,27 @@ impl ColourPanel {
         ui.horizontal(|ui| {
             label(ui, "Name");
             ui.add(egui::TextEdit::singleline(&mut edited.name).desired_width(150.0));
+        });
+        // Looks to begin from (feedback F19.3): one click puts a whole chain in place.
+        ui.add_space(6.0);
+        ui.label(RichText::new("LOOKS TO BEGIN FROM").size(11.0).strong());
+        ui.horizontal_wrapped(|ui| {
+            for (name, modules) in sg_core::built_in_looks() {
+                let chosen = edited.look == modules;
+                let button = ui.selectable_label(chosen, name);
+                button.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::Button, true, chosen, format!("Look {name}"))
+                });
+                let tip = "Puts this look in place of the chain below; its modules can then be changed one by one. \
+                           Undo brings the chain back.";
+                if button.on_hover_text(tip).clicked() {
+                    edited.look = modules;
+                    edited.look_on = true;
+                }
+            }
+            if ui.selectable_label(edited.look.is_empty(), "None").on_hover_text("Empties the chain").clicked() {
+                edited.look.clear();
+            }
         });
 
         ui.add_space(6.0);

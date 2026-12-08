@@ -96,6 +96,28 @@ bypass and a mix amount. Initial modules:
   picture (not the frame); grain is per frame pixel and new every frame.
 - Match and look act per layer before compositing, in linear light.
 
+### Scenarios by track, looks to begin from (feedback F19.3, F19.4, 2026-12-08)
+
+Agreed in F19.4: a scenario is given whole tracks, and a change to it
+shows on everything at once. The details are `PROPOSED`.
+
+- A scenario lists video tracks besides assets (`Scenario::tracks`).
+  Every clip on such a track has the scenario's look, whatever asset it
+  shows (so also parts made by a model, cut-outs and takes that were
+  never put into the scenario). A track is in one scenario at most, and
+  the track's scenario comes before the asset's.
+- The match needs measurements, which only member assets have: a clip
+  that is in a scenario through its track alone gets the look without the
+  match.
+- The Colour panel does all of it: "New scenario", a switch per video
+  track ("For the tracks"), and ten looks to begin from (Clean, Punchy,
+  Teal and orange, Warm film, Cold night, Dark and moody, Bleach, Faded,
+  Dreamy, Black and white). A look is a whole chain of the modules
+  above (`built_in_looks`), so it needs no file and can be changed knob
+  by knob once chosen. The film looks from files ("Add the built-in
+  looks" in the Film look module) stay as they were.
+
+
 ## Whip-pan transition
 
 Placed on a cut between two clips that have handles (spare frames past the cut).

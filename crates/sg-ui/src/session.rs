@@ -886,6 +886,43 @@ pub enum ScenarioChoice {
 }
 
 impl Session {
+    /// A new, empty scenario; returns it.
+    pub fn add_scenario(&mut self) -> Result<sg_core::ScenarioId, OpError> {
+        let number = self.project().scenarios.len() + 1;
+        let scenario =
+            sg_core::Scenario::new(self.ids.scenario(), format!("Scenario {number}"), (number - 1) as u8 % 8);
+        let id = scenario.id;
+        self.apply(Op::SetScenario { id, scenario: Some(Box::new(scenario)) }, None)?;
+        Ok(id)
+    }
+
+    /// Gives a whole track to a scenario, or (`None`) to none: every clip
+    /// on it then has that scenario's look. A track is in one at most. One undo step.
+    pub fn assign_track_scenario(
+        &mut self,
+        track: sg_core::TrackId,
+        scenario: Option<sg_core::ScenarioId>,
+    ) -> Result<(), OpError> {
+        let project = self.project().clone();
+        let mut ops = Vec::new();
+        for other in project.scenarios.values() {
+            let (had, wanted) = (other.tracks.contains(&track), scenario == Some(other.id));
+            if had != wanted {
+                let mut edited = sg_core::Scenario::clone(other);
+                if wanted {
+                    edited.tracks.insert(track);
+                } else {
+                    edited.tracks.remove(&track);
+                }
+                ops.push(Op::SetScenario { id: edited.id, scenario: Some(Box::new(edited)) });
+            }
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.apply(Op::Batch(ops), None)
+    }
+
     /// Moves an asset into a scenario (an asset is in one at most), making
     /// the scenario if asked. Returns the scenario it is in now and the
     /// undo group of the change, so that its measurement can join it.

@@ -399,6 +399,8 @@ pub enum DevStep {
     Blurred,
     /// Find the key of the selected asset's music.
     FindKey,
+    /// Put a built-in look on a scenario for the first video track.
+    Preset(String),
     /// Make the selected clip's sky transparent.
     Sky,
     /// Change the selected clip by a sentence: `<service's name>:<sentence>`.
@@ -1320,6 +1322,26 @@ impl Shell {
                 }
             }
             DevStep::Look(what) => self.script_look(&what),
+            DevStep::Preset(name) => {
+                let look = sg_core::built_in_looks().into_iter().find(|(known, _)| known.eq_ignore_ascii_case(&name));
+                let done = (|| {
+                    let (session, (_, look)) = (self.session.as_mut()?, look?);
+                    let project = session.project().clone();
+                    let track =
+                        project.sequences.first()?.tracks.iter().find(|t| t.kind == sg_core::TrackKind::Video)?.id;
+                    let id = match project.scenarios.keys().next() {
+                        Some(id) => *id,
+                        None => session.add_scenario().ok()?,
+                    };
+                    session.assign_track_scenario(track, Some(id)).ok()?;
+                    let mut edited = sg_core::Scenario::clone(session.project().scenarios.get(&id)?);
+                    edited.look = look;
+                    session.apply(Op::SetScenario { id, scenario: Some(Box::new(edited)) }, None).ok()
+                })();
+                if done.is_none() {
+                    self.error = Some(format!("preset: no such look, or no video track ({name})"));
+                }
+            }
             DevStep::Lut(name) => {
                 // The table of the first scenario.
                 if let Some(session) = &mut self.session

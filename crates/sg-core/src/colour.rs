@@ -5,11 +5,11 @@
 //! compositor's shader does the same sums (`sg-render`, composite.wgsl) and
 //! a test holds the two together.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AssetId, ScenarioId};
+use crate::ids::{AssetId, ScenarioId, TrackId};
 
 /// Rec.709 luminance weights.
 pub const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
@@ -342,6 +342,101 @@ impl Module {
     }
 }
 
+/// Looks to begin from (feedback F19.3): whole chains by name, made of
+/// the modules above only, so that they need no file and can be taken
+/// apart and changed knob by knob once chosen.
+pub fn built_in_looks() -> Vec<(&'static str, Vec<Module>)> {
+    use ModuleKind::{Balance, Colour, Glow, Grain, Sharpen, SplitTone, Tone, Vignette};
+    let m = |kind: ModuleKind, knobs: [f32; 4]| Module { kind, on: true, mix: 1.0, knobs }.clamped();
+    vec![
+        ("Clean", vec![m(Tone, [0.15, 0.3, 0.05, 0.18]), m(Colour, [1.08, 0.15, 0.0, 0.0])]),
+        (
+            "Punchy",
+            vec![
+                m(Tone, [0.35, 0.4, -0.1, 0.18]),
+                m(Colour, [1.15, 0.25, 0.0, 0.0]),
+                m(Sharpen, [0.5, 1.5, 0.0, 0.0]),
+                m(Vignette, [0.2, 0.9, 0.5, 0.0]),
+            ],
+        ),
+        (
+            "Teal and orange",
+            vec![
+                m(Tone, [0.2, 0.35, 0.0, 0.18]),
+                m(SplitTone, [195.0, 35.0, 0.35, 0.0]),
+                m(Colour, [1.05, 0.2, 0.0, 0.0]),
+                m(Vignette, [0.2, 0.9, 0.5, 0.0]),
+            ],
+        ),
+        (
+            "Warm film",
+            vec![
+                m(Balance, [0.15, 0.02, 0.0, 0.0]),
+                m(Tone, [0.15, 0.5, 0.12, 0.18]),
+                m(SplitTone, [30.0, 45.0, 0.15, 0.0]),
+                m(Glow, [0.7, 3.0, 0.35, 0.5]),
+                m(Grain, [0.18, 1.6, 0.0, 0.0]),
+            ],
+        ),
+        (
+            "Cold night",
+            vec![
+                m(Balance, [-0.3, -0.05, -0.5, 0.0]),
+                m(Tone, [0.25, 0.3, -0.15, 0.14]),
+                m(SplitTone, [220.0, 200.0, 0.3, -0.2]),
+                m(Colour, [0.8, 0.0, 0.0, 0.0]),
+                m(Vignette, [0.4, 0.8, 0.5, 0.0]),
+            ],
+        ),
+        (
+            "Dark and moody",
+            vec![
+                m(Balance, [-0.05, 0.0, -0.4, 0.0]),
+                m(Tone, [0.4, 0.45, -0.25, 0.16]),
+                m(SplitTone, [200.0, 30.0, 0.25, -0.1]),
+                m(Colour, [0.85, 0.1, 0.0, 0.0]),
+                m(Vignette, [0.5, 0.75, 0.5, 0.0]),
+            ],
+        ),
+        (
+            "Bleach",
+            vec![
+                m(Colour, [0.45, 0.0, 0.0, 0.0]),
+                m(Tone, [0.5, 0.3, -0.1, 0.18]),
+                m(Sharpen, [0.4, 1.5, 0.0, 0.0]),
+                m(Grain, [0.12, 1.5, 0.0, 0.0]),
+            ],
+        ),
+        (
+            "Faded",
+            vec![
+                m(Tone, [-0.1, 0.5, 0.35, 0.18]),
+                m(Colour, [0.8, 0.1, 0.0, 0.0]),
+                m(SplitTone, [210.0, 45.0, 0.15, 0.0]),
+                m(Grain, [0.12, 1.5, 0.0, 0.0]),
+            ],
+        ),
+        (
+            "Dreamy",
+            vec![
+                m(Glow, [0.5, 5.0, 0.8, 0.3]),
+                m(Tone, [-0.05, 0.5, 0.15, 0.18]),
+                m(Colour, [1.1, 0.2, 0.0, 0.0]),
+                m(Sharpen, [-0.2, 2.0, 0.0, 0.0]),
+            ],
+        ),
+        (
+            "Black and white",
+            vec![
+                m(Colour, [0.0, 0.0, 0.0, 0.0]),
+                m(Tone, [0.35, 0.35, 0.0, 0.18]),
+                m(Grain, [0.2, 1.8, 0.0, 0.0]),
+                m(Vignette, [0.3, 0.85, 0.5, 0.0]),
+            ],
+        ),
+    ]
+}
+
 /// Modules a chain can hold (the shader's uniform has room for this many).
 pub const MAX_MODULES: usize = 8;
 
@@ -375,6 +470,11 @@ pub struct Scenario {
     /// TOML wants plain values first.)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lut: String,
+    /// Whole tracks that belong to it (feedback F19.4): every clip on such
+    /// a track has this scenario's look, whatever asset it shows. A track
+    /// is in one scenario at most, and comes before the asset's own.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub tracks: BTreeSet<TrackId>,
     /// The look chain, in the order it is applied.
     #[serde(default)]
     pub look: Vec<Module>,
@@ -396,6 +496,7 @@ impl Scenario {
             look: Vec::new(),
             members: BTreeMap::new(),
             lut: String::new(),
+            tracks: BTreeSet::new(),
         }
     }
 

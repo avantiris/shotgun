@@ -91,6 +91,8 @@ fn parse_step(text: &str) -> anyhow::Result<Step> {
         "scenario" => Step::Dev(DevStep::Scenario(need()?)),
         // look:<module>:<k0>,<k1>,<k2>,<k3> adds a module to the shown scenario.
         "look" => Step::Dev(DevStep::Look(need()?)),
+        // preset:<name of a built-in look>: on a scenario for the first video track (made if there is none).
+        "preset" => Step::Dev(DevStep::Preset(need()?)),
         "hero" => Step::Dev(DevStep::Hero),
         "lut" => Step::Dev(DevStep::Lut(need()?)),
         "transition" => Step::Dev(DevStep::Act(Action::Transition)),

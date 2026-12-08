@@ -1893,7 +1893,7 @@ impl Timeline {
                     // The scenario of the clip's asset: a stripe in its colour along the top.
                     if has_scenarios
                         && track.kind == TrackKind::Video
-                        && let Some(scenario) = project.scenario_of(clip.asset)
+                        && let Some(scenario) = project.scenario_for(track.id, clip.asset)
                     {
                         let stripe = crate::colour_panel::stripe(scenario);
                         instances.push(Instance::new(quad(x0 + 1.0, y0, x1 - 1.0, y0 + 3.0), stripe, 0.0, 0.0));

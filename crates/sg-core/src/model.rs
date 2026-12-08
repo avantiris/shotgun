@@ -637,6 +637,18 @@ impl Project {
         self.scenarios.values().find(|s| s.members.contains_key(&asset))
     }
 
+    /// The scenario a clip of `asset` on `track` belongs to: the track's
+    /// if the whole track was given one, else the asset's.
+    pub fn scenario_for(&self, track: TrackId, asset: AssetId) -> Option<&Arc<Scenario>> {
+        self.scenarios.values().find(|s| s.tracks.contains(&track)).or_else(|| self.scenario_of(asset))
+    }
+
+    /// The colour treatment of a clip of `asset` on `track`: `None` if it has none.
+    pub fn grade_for(&self, track: TrackId, asset: AssetId) -> Option<Grade> {
+        let grade = self.scenario_for(track, asset)?.grade(asset);
+        (!grade.is_neutral()).then_some(grade)
+    }
+
     /// The colour treatment of pictures of `asset`: `None` if it has none.
     pub fn grade_of(&self, asset: AssetId) -> Option<Grade> {
         let grade = self.scenario_of(asset)?.grade(asset);
@@ -668,6 +680,43 @@ mod tests {
         assert_eq!(off.switched(0, false).switched(6, false), set);
         // (No such stage: nothing happens.)
         assert_eq!(set.switched(40, true), set);
+    }
+
+    #[test]
+    fn a_track_given_to_a_scenario_comes_before_the_assets_own() {
+        use crate::ids::ScenarioId;
+        let mut project = Project::new(crate::ids::ProjectId(1), "p");
+        let (by_asset, by_track) = (ScenarioId(1), ScenarioId(2));
+        let mut one = Scenario::new(by_asset, "Asset's", 0);
+        one.members.insert(AssetId(7), crate::Member::default());
+        let mut two = Scenario::new(by_track, "Track's", 1);
+        two.tracks.insert(TrackId(3));
+        two.look = crate::built_in_looks().remove(1).1;
+        Arc::make_mut(&mut project.scenarios).insert(by_asset, Arc::new(one));
+        Arc::make_mut(&mut project.scenarios).insert(by_track, Arc::new(two.clone()));
+        // On the track: the track's scenario, whatever the asset; elsewhere the asset's, or none.
+        assert_eq!(project.scenario_for(TrackId(3), AssetId(7)).map(|s| s.id), Some(by_track));
+        assert_eq!(project.scenario_for(TrackId(3), AssetId(99)).map(|s| s.id), Some(by_track));
+        assert_eq!(project.scenario_for(TrackId(4), AssetId(7)).map(|s| s.id), Some(by_asset));
+        assert_eq!(project.scenario_for(TrackId(4), AssetId(99)).map(|s| s.id), None);
+        // An asset that was never measured has the look all the same.
+        let grade = project.grade_for(TrackId(3), AssetId(99)).unwrap();
+        assert_eq!(grade.look.len(), two.look.len());
+        // The tracks are kept in the scenario's file.
+        let text = toml::to_string(&two).unwrap();
+        assert_eq!(toml::from_str::<Scenario>(&text).unwrap(), two);
+    }
+
+    #[test]
+    fn the_looks_to_begin_from_fit_a_chain_and_stay_in_range() {
+        let looks = crate::built_in_looks();
+        assert!(looks.len() >= 8);
+        for (name, modules) in looks {
+            assert!(!modules.is_empty() && modules.len() <= crate::colour::MAX_MODULES, "{name}");
+            for module in modules {
+                assert_eq!(module, module.clamped(), "{name}");
+            }
+        }
     }
 
     #[test]

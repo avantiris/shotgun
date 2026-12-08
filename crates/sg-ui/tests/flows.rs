@@ -376,6 +376,43 @@ fn right_click_on_the_empty_timeline_adds_and_removes_tracks() {
 }
 
 #[test]
+fn a_scenario_is_made_given_a_track_and_a_look_in_the_colour_panel() {
+    let mut harness = editor();
+    place(&mut harness, "first take");
+    harness.key_press(Key::K);
+    harness.run_steps(2);
+    if harness.query_by_label("New scenario").is_none() {
+        click(&mut harness, "Colour");
+    }
+    let graded = |harness: &Harness<'_, App>| {
+        let project = harness.state().shell.session().unwrap().project().clone();
+        let track = &project.sequences[0].tracks[0];
+        let clip = track.clips.iter().next().unwrap();
+        project.grade_for(track.id, clip.asset)
+    };
+    assert_eq!(graded(&harness), None);
+    // Nothing has to be set up elsewhere: the scenario is made here, and a track switched on for it.
+    click(&mut harness, "New scenario");
+    harness.run_steps(2);
+    click(&mut harness, "Scenario for track V1");
+    harness.run_steps(2);
+    assert_eq!(graded(&harness), None, "a scenario without a look changes nothing");
+    // One click on a look: every clip on the track has it at once, whatever asset it shows.
+    click(&mut harness, "Look Punchy");
+    harness.run_steps(2);
+    let grade = graded(&harness).expect("the clip on the track is graded");
+    assert_eq!(grade.look.len(), 4);
+    // Another look takes its place; "None" empties the chain; the track switched off, nothing is left.
+    click(&mut harness, "Look Black and white");
+    harness.run_steps(2);
+    assert_eq!(graded(&harness).unwrap().look[0].kind, sg_core::ModuleKind::Colour);
+    click(&mut harness, "Scenario for track V1");
+    harness.run_steps(2);
+    assert_eq!(graded(&harness), None);
+    assert_eq!(harness.state().shell.error_shown(), None);
+}
+
+#[test]
 fn a_track_is_given_a_colour_in_its_menu() {
     let mut harness = editor();
     let colour = |harness: &Harness<'_, App>| {

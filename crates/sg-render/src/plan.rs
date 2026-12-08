@@ -157,7 +157,7 @@ fn layer(
         (num.div_euclid(den) as i64).clamp(0, video.frames - 1)
     };
     // The scenario's match and look, then the clip's own trim on top of the match.
-    let mut grade = project.grade_of(clip.asset);
+    let mut grade = project.grade_for(track.id, clip.asset);
     if let Some(trim) = props.as_ref().and_then(|p| p.trim_gain()) {
         let graded = grade.get_or_insert(Grade { correction: sg_core::Correction::NONE, look: Vec::new(), lut: None });
         for (gain, by) in graded.correction.gain.iter_mut().zip(trim) {
