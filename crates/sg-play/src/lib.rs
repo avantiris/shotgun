@@ -1012,6 +1012,10 @@ impl State {
                     recv(results) -> decoded => {
                         if let Ok(decoded) = decoded {
                             self.pool.answered(&decoded.key);
+                            // (Given up because playback went past it: not a fault.)
+                            if decoded.skipped {
+                                continue;
+                            }
                             match decoded.frame {
                                 Ok(frame) => {
                                     let t = Instant::now();

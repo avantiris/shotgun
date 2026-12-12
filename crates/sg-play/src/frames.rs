@@ -39,7 +39,17 @@ struct Request {
 pub struct Decoded {
     pub key: FrameKey,
     pub frame: Result<VideoFrame, String>,
+    /// Not decoded: playback had gone past it before its turn came.
+    pub skipped: bool,
 }
+
+/// How many frames of one file may wait for a worker before the oldest
+/// are given up: what the player asks ahead of the playhead, and a few.
+/// A file that decodes slower than it plays (a lossless picture with
+/// transparency, a 4K original without its proxy yet) would otherwise
+/// fall further and further behind and never show a picture at all
+/// while playing (feedback F20.4); this way it shows fewer.
+const WAITING_MOST: usize = 8;
 
 /// Longest side of a preview frame per quality. Stills can be far larger
 /// than any viewer; they are scaled at decode.
@@ -82,11 +92,42 @@ const OPEN_DECODERS: usize = 6;
 fn worker(requests: Receiver<Request>, results: Sender<Decoded>, epoch: Arc<AtomicU64>) {
     // Most recently used last.
     let mut decoders: Vec<((AssetId, Quality, bool), PathBuf, VideoDecoder)> = Vec::new();
-    for request in requests {
-        // A seek happened since this was asked for: nobody wants it any more.
-        if request.epoch < epoch.load(Ordering::Relaxed) {
-            continue;
+    let mut waiting: std::collections::VecDeque<Request> = std::collections::VecDeque::new();
+    loop {
+        // Everything that has been asked for by now, in the order it was asked.
+        if waiting.is_empty() {
+            match requests.recv() {
+                Ok(request) => waiting.push_back(request),
+                Err(_) => return,
+            }
         }
+        waiting.extend(requests.try_iter());
+        // A seek happened since these were asked for: nobody wants them any more.
+        let now = epoch.load(Ordering::Relaxed);
+        waiting.retain(|request| request.epoch >= now);
+        // Too many of one file: the oldest are behind the playhead by now.
+        let of = |request: &Request| (request.key.asset, request.key.quality, request.key.stable);
+        let mut counts: HashMap<(AssetId, Quality, bool), usize> = HashMap::new();
+        for request in &waiting {
+            *counts.entry(of(request)).or_default() += 1;
+        }
+        let mut gave_up = Vec::new();
+        waiting.retain(|request| {
+            let left = counts.entry(of(request)).or_default();
+            let keep = *left <= WAITING_MOST;
+            if !keep {
+                *left -= 1;
+                gave_up.push(request.key);
+            }
+            keep
+        });
+        for key in gave_up {
+            let late = Decoded { key, frame: Err("playback went past it".to_owned()), skipped: true };
+            if results.send(late).is_err() {
+                return;
+            }
+        }
+        let Some(request) = waiting.pop_front() else { continue };
         let id = (request.key.asset, request.key.quality, request.key.stable);
         let (path, threads) = source(&request.root, &request.asset, request.key.quality, request.key.stable);
         // Full-quality frames of long-GOP video: roll forward on the GPU and
@@ -126,7 +167,7 @@ fn worker(requests: Receiver<Request>, results: Sender<Decoded>, epoch: Arc<Atom
             }
             Err(e) => Err(format!("{}: {e}", path.display())),
         };
-        if results.send(Decoded { key: request.key, frame }).is_err() {
+        if results.send(Decoded { key: request.key, frame, skipped: false }).is_err() {
             return;
         }
     }
@@ -137,6 +178,8 @@ pub struct Pool {
     epoch: Arc<AtomicU64>,
     /// Requests sent and not answered yet.
     pending: HashMap<FrameKey, u64>,
+    /// The worker each file goes to.
+    lanes: HashMap<(AssetId, Quality, bool), usize>,
 }
 
 const WORKERS: usize = 4;
@@ -151,7 +194,7 @@ impl Pool {
             std::thread::Builder::new().name(format!("sg-decode-{i}")).spawn(move || worker(rx, results, epoch))?;
             workers.push(tx);
         }
-        Ok(Pool { workers, epoch, pending: HashMap::new() })
+        Ok(Pool { workers, epoch, pending: HashMap::new(), lanes: HashMap::new() })
     }
 
     /// Everything asked for so far is obsolete (the playhead jumped).
@@ -168,8 +211,25 @@ impl Pool {
         self.pending.insert(key, epoch);
         // One asset and quality always goes to the same worker, so its
         // decoder stays warm and sequential requests decode sequentially.
-        let lane = (key.asset.0 as usize ^ (key.asset.0 >> 64) as usize).wrapping_add(key.quality as usize)
-            % self.workers.len();
+        // A new one goes to the worker with the fewest: two pictures over
+        // each other then decode side by side instead of taking turns on
+        // one worker while the others idle.
+        if self.lanes.len() > 256 {
+            self.lanes.clear();
+        }
+        let id = (key.asset, key.quality, key.stable);
+        let lane = match self.lanes.get(&id) {
+            Some(lane) => *lane,
+            None => {
+                let mut load = vec![0usize; self.workers.len()];
+                for lane in self.lanes.values() {
+                    load[*lane] += 1;
+                }
+                let least = (0..load.len()).min_by_key(|lane| load[*lane]).unwrap_or(0);
+                self.lanes.insert(id, least);
+                least
+            }
+        };
         let _ = self.workers[lane].send(Request { key, root: root.to_owned(), asset: asset.clone(), epoch });
     }
 
@@ -246,7 +306,8 @@ impl TextureCache {
     pub fn nearest_before(&self, asset: AssetId, frame: i64) -> Option<FrameKey> {
         self.entries
             .keys()
-            .filter(|k| k.asset == asset && k.frame <= frame && frame - k.frame <= 8)
+            // (Up to a second back: a picture that is late beats none.)
+            .filter(|k| k.asset == asset && k.frame <= frame && frame - k.frame <= 60)
             .max_by_key(|k| (k.frame, k.quality == Quality::Proxy))
             .copied()
     }
