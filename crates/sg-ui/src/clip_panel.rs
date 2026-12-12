@@ -39,6 +39,9 @@ pub struct ClipPanel {
     pub recording: bool,
     /// An asset whose stabilised copy should be made; taken by the shell.
     pub stabilise_request: Option<sg_core::AssetId>,
+    /// The clip's speed is to be this many percent, its length following:
+    /// (track, clip, percent, what follows moves along, undo group).
+    pub retime_request: Option<(sg_core::TrackId, sg_core::ClipId, u32, bool, Option<u64>)>,
     /// The clip is to be played in this many frames (a camera move), and
     /// whether what follows moves up: (track, clip, frames, follow).
     pub through_request: Option<(sg_core::TrackId, Clip, i64, bool)>,
@@ -79,9 +82,30 @@ fn commit(
     group: Option<u64>,
     error: &mut Option<String>,
 ) {
+    // What is set on one clip of a group goes for all of them (feedback
+    // F20.1). (Looks at the clips that have properties, not at every clip.)
+    let mut ops = Vec::new();
+    if target.props.group != 0 && props.group == target.props.group {
+        for track in sequence.tracks.iter() {
+            for (id, other) in
+                track.props.iter().filter(|(id, other)| other.group == props.group && **id != target.clip.id)
+            {
+                let carried = other.carried(&target.props, &props);
+                if carried != **other {
+                    ops.push(Op::SetClipProps {
+                        seq: sequence.id,
+                        track: track.id,
+                        clip: *id,
+                        props: Some(Box::new(carried)),
+                    });
+                }
+            }
+        }
+    }
     // Defaults are not stored.
     let props = (props != ClipProps::default()).then(|| Box::new(props));
-    let op = Op::SetClipProps { seq: sequence.id, track: target.track.id, clip: target.clip.id, props };
+    ops.insert(0, Op::SetClipProps { seq: sequence.id, track: target.track.id, clip: target.clip.id, props });
+    let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch(ops) };
     if let Err(e) = session.apply(op, group) {
         *error = Some(e.to_string());
     }
@@ -348,7 +372,8 @@ impl ClipPanel {
             changed |= value_row(ui, "Volume", &mut props.gain_db, at, -60.0..=24.0, 0.1, " dB");
         }
         if props.title.is_none() {
-            ui.horizontal(|ui| {
+            let mut respeed = None;
+            ui.horizontal_wrapped(|ui| {
                 ui.add_sized(
                     [84.0, 16.0],
                     egui::Label::new(RichText::new("Speed").color(theme::DIM)).halign(egui::Align::LEFT),
@@ -363,12 +388,33 @@ impl ClipPanel {
                             .suffix(" %")
                             .max_decimals(0),
                     )
+                    .on_hover_text(
+                        "How fast the clip plays. Its length follows: twice as fast is half as long. Clips \
+                         grouped with it get the same speed.",
+                    )
                     .changed()
                 {
-                    props.speed = (percent.round().max(1.0) as u32, 100);
-                    changed = true;
+                    // (Its length changes with it: done by the timeline, not as a property alone.)
+                    respeed = Some(percent.round().max(1.0) as u32);
+                }
+                let mut follow = self.through.is_none_or(|(_, follow)| follow);
+                let ticked = ui.checkbox(&mut follow, "what follows moves along").on_hover_text(
+                    "On: when this clip gets shorter or longer, the clips after it move with its end on every \
+                     track, and nothing is left empty or in the way. A song that lies under everything stays \
+                     where it is, so what follows is then earlier or later against the song. Off: what follows \
+                     stays in time with the song; a shorter clip leaves a gap, a longer one needs the room.",
+                );
+                if ticked.changed() {
+                    self.through = Some((self.through.map_or(4, |(frames, _)| frames), follow));
                 }
             });
+            if let Some(percent) = respeed {
+                let dragging = ui.input(|i| i.pointer.any_down());
+                let group = self.group_for(dragging, session);
+                let follow = self.through.is_none_or(|(_, follow)| follow);
+                self.retime_request = Some((target.track.id, target.clip.id, percent, follow, group));
+                return;
+            }
         }
         if video && props.title.is_none() {
             ui.horizontal(|ui| {
@@ -382,7 +428,7 @@ impl ClipPanel {
                     .changed();
             });
             // A camera move played in a few frames (feedback F19.6).
-            let (mut frames, mut follow) = self.through.unwrap_or((4, true));
+            let (mut frames, follow) = self.through.unwrap_or((4, true));
             ui.horizontal_wrapped(|ui| {
                 ui.add_sized(
                     [84.0, 16.0],
@@ -399,13 +445,8 @@ impl ClipPanel {
                 if go.on_hover_text(tip).clicked() {
                     self.through_request = Some((target.track.id, target.clip, frames, follow));
                 }
-                ui.add(egui::DragValue::new(&mut frames).range(2..=30).speed(0.1).suffix(" frames"));
-                ui.checkbox(&mut follow, "what follows moves up").on_hover_text(
-                    "On: the clips after it move earlier on every track, and nothing is left empty. A song that \
-                     lies under everything stays where it is, so what follows is then earlier against the song. \
-                     Off: the clip sits at the end of where it was, what follows stays in time with the song, \
-                     and the gap before it is yours to fill (another angle).",
-                );
+                ui.add(egui::DragValue::new(&mut frames).range(2..=30).speed(0.1).suffix(" frames"))
+                    .on_hover_text("With \"what follows moves along\" off, the clip sits at the end of where it was.");
             });
             self.through = Some((frames, follow));
             // A factor on the speed that keyframes can change along the clip.

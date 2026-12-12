@@ -233,3 +233,32 @@ the file and `scripts/run-hidden.sh` points them away from the user's.
 
 Rule for text fields: while one has focus, keys without Ctrl go to the text;
 Ctrl bindings and Esc keep working.
+
+## Editing rules from feedback round 10 (2026-12-12)
+
+Agreed (F20.1 to F20.3); how each is done is `PROPOSED`.
+
+- **A clip's speed changes its length.** The clip plays the same stretch
+  of its source at the new speed: twice as fast is half as long. Its
+  sound goes along. "What follows moves along" (Clip panel, beside the
+  speed; on to begin with) moves the clips after it with its end on
+  every track; a song lying under everything as one clip stays. Off, a
+  shorter clip leaves a gap and a longer one needs the room (and says so
+  if there is none).
+- **What is set on one clip of a group goes for all of them**: position,
+  size, turn, opacity, crop, volume, fades, speed ramp, exposure, warmth,
+  stabilising, blur of motion, and the speed (each clip then has the
+  length that goes with it). Not the title, the transition into a clip
+  or the group itself.
+- **"Merge the selected clips into one"** (a clip's menu): the selected
+  clips, alone, are rendered as the export renders them (their effects,
+  transitions and colour; HEVC 10 bit at the sequence's size) into a
+  file kept with the project. It becomes an asset ("merged 1") and one
+  clip in the place of the selected ones, on the row of the topmost
+  picture among them. Sound is in it if sound clips were selected (as
+  their tracks' chains make it; on a track with a chain of its own it
+  goes through that chain again). With one clip selected, that one is
+  made final. Where the pictures do not cover the frame the result is
+  black there, not transparent.
+- A right click on a clip that is selected keeps the others selected
+  with it.

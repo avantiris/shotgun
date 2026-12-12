@@ -97,6 +97,8 @@ fn parse_step(text: &str) -> anyhow::Result<Step> {
         "push" => Step::Dev(DevStep::Push),
         // through:<frames>: the selected clip, a camera move, played in that many frames.
         "through" => Step::Dev(DevStep::Through(need()?.parse()?)),
+        // merge: the selected clips into one finished clip.
+        "merge" => Step::Dev(DevStep::Merge),
         "hero" => Step::Dev(DevStep::Hero),
         "lut" => Step::Dev(DevStep::Lut(need()?)),
         "transition" => Step::Dev(DevStep::Act(Action::Transition)),

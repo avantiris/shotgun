@@ -205,6 +205,8 @@ pub struct Timeline {
     pub beat_request: Option<AssetId>,
     /// A clip is to get another sky ("Another sky" in its menu); taken by the shell.
     pub sky_request: Option<(TrackId, Clip)>,
+    /// The selected clips are to be made into one finished clip (feedback F20.3).
+    pub merge_request: bool,
     /// A clip is to be changed by a sentence: the shell opens the window for it.
     pub sentence_request: Option<(TrackId, Clip)>,
     /// What the grid of a sequence with a tempo is made of.
@@ -287,6 +289,7 @@ impl Default for Timeline {
             grid_for: None,
             beat_request: None,
             sky_request: None,
+            merge_request: false,
             sentence_request: None,
             grid_step: GridStep::Auto,
             record_track: None,
@@ -438,6 +441,18 @@ fn sequence_end(sequence: &Sequence) -> i64 {
     sequence.tracks.iter().map(|t| Lane::of(t, sequence).frame(t.clips.end())).max().unwrap_or(0)
 }
 
+/// How [`Timeline::retime`] changes a clip's length.
+pub(crate) struct Retime {
+    /// The new length, in frames of the sequence.
+    pub frames: i64,
+    /// Also switch the blur of motion on and take its ramp and fades off (a camera move).
+    pub blur: bool,
+    /// What comes after it moves with its end.
+    pub follow: bool,
+    /// A shorter clip sits at the end of where it was, not at the start.
+    pub at_end: bool,
+}
+
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -545,11 +560,7 @@ impl Timeline {
     /// A camera move played in a few frames (feedback F19.6): the clip,
     /// which shows the camera travelling from one place to the next, is
     /// made `frames` long and plays all it played before in that time,
-    /// with the blur of motion. Its sound, if it lies beside it, goes
-    /// along. With `follow` what comes after moves up on every track (a
-    /// song that lies under all of it as one clip stays, so what follows
-    /// is then earlier against the song); without, the clip sits at the
-    /// end of where it was and a gap opens before it. One undo step.
+    /// with the blur of motion. See [`Timeline::retime`].
     pub(crate) fn speed_through(
         session: &mut Session,
         sequence: &Sequence,
@@ -558,15 +569,36 @@ impl Timeline {
         frames: i64,
         follow: bool,
     ) -> Result<(), sg_core::OpError> {
-        let frames = frames.max(1);
-        if track.kind != TrackKind::Video || frames >= clip.len {
+        if track.kind != TrackKind::Video || frames.max(1) >= clip.len {
             return Ok(());
         }
+        let how = Retime { frames: frames.max(1), blur: true, follow, at_end: !follow };
+        Timeline::retime(session, sequence, track, clip, how, None)
+    }
+
+    /// Gives a clip another length in which it plays all it played before:
+    /// a change of its speed (feedback F20.2: faster is shorter). Its
+    /// sound, if it lies beside it, goes along. With `follow` what comes
+    /// after moves with its end on every track (a song that lies under
+    /// all of it as one clip stays where it is); without, a shorter clip
+    /// leaves a gap (after it, or before it with `at_end`) and a longer
+    /// one needs the room. One undo step, or part of `group`.
+    pub(crate) fn retime(
+        session: &mut Session,
+        sequence: &Sequence,
+        track: &Track,
+        clip: Clip,
+        how: Retime,
+        group: Option<u64>,
+    ) -> Result<(), sg_core::OpError> {
         let seq = sequence.id;
-        let removed = clip.len - frames;
+        let own = Lane::of(track, sequence);
+        let frames = how.frames.max(1);
+        // By how many frames its end moves (negative: earlier).
+        let moved = frames - own.frame(clip.len);
         let mut ops = Vec::new();
         let mut done: Vec<TrackId> = Vec::new();
-        // The picture, and the sound of the same take on other tracks.
+        // The clip, and the picture or sound of the same take on other tracks.
         let mut members = vec![(Arc::new(Track::clone(track)), clip)];
         for partner in Timeline::partners(sequence, track, &clip) {
             if let Some(other) = sequence.tracks.iter().find(|t| t.id == partner.track)
@@ -583,35 +615,85 @@ impl Timeline {
             let length = lane.units(frames).max(1);
             let common = gcd(played as u64, length as u64).max(1);
             props.speed = ((played as u64 / common).min(u32::MAX as u64) as u32, (length as u64 / common) as u32);
-            props.ramp = sg_core::Param::constant(1.0);
-            props.blend = on.kind == TrackKind::Video;
-            (props.fade_in, props.fade_out) = (0, 0);
-            let start = if follow { member.start } else { member.end() - length };
-            ops.push(Op::SetClip {
-                seq,
-                track: on.id,
-                start: member.start,
-                clip: Clip { start, len: length, ..*member },
-            });
-            ops.push(Op::SetClipProps { seq, track: on.id, clip: member.id, props: Some(Box::new(props)) });
-            if follow {
-                ops.push(Op::ShiftFrom { seq, track: on.id, from: member.end(), delta: -(member.len - length) });
+            if how.blur {
+                props.ramp = sg_core::Param::constant(1.0);
+                props.blend = on.kind == TrackKind::Video;
+                (props.fade_in, props.fade_out) = (0, 0);
             }
+            let change = length - member.len;
+            let start = if how.at_end { member.end() - length } else { member.start };
+            let set =
+                Op::SetClip { seq, track: on.id, start: member.start, clip: Clip { start, len: length, ..*member } };
+            let shift = Op::ShiftFrom { seq, track: on.id, from: member.end(), delta: change };
+            // (Room first when it grows; the clip first when it shrinks.)
+            match (how.follow, change > 0) {
+                (true, true) => ops.extend([shift, set]),
+                (true, false) => ops.extend([set, shift]),
+                (false, _) => ops.push(set),
+            }
+            let props = (props != ClipProps::default()).then(|| Box::new(props));
+            ops.push(Op::SetClipProps { seq, track: on.id, clip: member.id, props });
             done.push(on.id);
         }
-        if follow {
+        if how.follow && moved != 0 {
             // The other tracks follow, so that what comes after stays together.
+            let end = own.frame(clip.end());
             for other in sequence.tracks.iter().filter(|t| !done.contains(&t.id)) {
                 let lane = Lane::of(other, sequence);
-                ops.push(Op::ShiftFrom {
-                    seq,
-                    track: other.id,
-                    from: lane.units(clip.end()),
-                    delta: -lane.units(removed),
-                });
+                let delta = moved.signum() * lane.units(moved.abs());
+                ops.push(Op::ShiftFrom { seq, track: other.id, from: lane.units(end), delta });
             }
         }
-        session.apply(Op::Batch(ops), None)
+        session.apply(Op::Batch(ops), group)
+    }
+
+    /// A clip's speed set in percent (feedback F20.2), and that of every
+    /// clip grouped with it (F20.1): each gets the length in which it
+    /// plays what it played before at that speed.
+    pub(crate) fn respeed(
+        session: &mut Session,
+        track: TrackId,
+        clip: ClipId,
+        percent: u32,
+        follow: bool,
+        group: Option<u64>,
+    ) -> Result<(), sg_core::OpError> {
+        let project = session.project().clone();
+        let Some(sequence) = project.sequences.first() else { return Ok(()) };
+        // The clip and those of its group, the last on the timeline first:
+        // a clip that moves what follows it then moves none still to be done.
+        let grouped = sequence.track(track).and_then(|t| t.props_of(clip)).map_or(0, |p| p.group);
+        let mut members = vec![(track, clip)];
+        if grouped != 0 {
+            for other in sequence.tracks.iter() {
+                let same = other.props.iter().filter(|(id, props)| props.group == grouped && **id != clip);
+                members.extend(same.map(|(id, _)| (other.id, *id)));
+            }
+        }
+        let start_of = |(on, id): &(TrackId, ClipId)| {
+            let on = sequence.track(*on)?;
+            let found = on.clips.iter().find(|c| c.id == *id)?;
+            Some(Lane::of(on, sequence).frame(found.start))
+        };
+        members.retain(|member| start_of(member).is_some());
+        members.sort_by_key(|member| std::cmp::Reverse(start_of(member)));
+        // One step back for all of them.
+        let group = group.or_else(|| (members.len() > 1).then(|| session.new_group()));
+        for (on, id) in members {
+            // (As it is now: an earlier one of them may have moved it.)
+            let project = session.project().clone();
+            let Some(sequence) = project.sequences.first() else { break };
+            let Some(on) = sequence.track(on) else { continue };
+            let Some(found) = on.clips.iter().find(|c| c.id == id) else { continue };
+            let lane = Lane::of(on, sequence);
+            let played = on.props_of(id).map_or(found.len, |p| p.source_offset(found.len)).max(1);
+            let length = (played as f64 * 100.0 / percent.max(1) as f64).round().max(1.0) as i64;
+            let frames = lane.frame(length).max(1);
+            // (The sound of a take is done with its picture: asked again, nothing changes.)
+            let how = Retime { frames, blur: false, follow, at_end: false };
+            Timeline::retime(session, sequence, on, found, how, group)?;
+        }
+        Ok(())
     }
 
     /// The clips on other tracks that belong to `clip`: same asset, same
@@ -989,8 +1071,12 @@ impl Timeline {
             let on_lanes = pos.is_some_and(|p| p.x >= rect.left() + HEADER_W);
             self.menu_frame = frame;
             self.menu_clip = self.hit(sequence, row, frame).filter(|_| on_lanes).map(|(row, clip, _)| (row, clip));
-            // The menu acts on what is shown as selected.
-            if let Some((row, clip)) = self.menu_clip {
+            // The menu acts on what is shown as selected: a clip that is not
+            // selected becomes the selection; one that is keeps the others
+            // selected with it (to merge or group several).
+            if let Some((row, clip)) = self.menu_clip
+                && !self.is_selected(sequence.tracks[row].id, &clip)
+            {
                 self.select(sequence, &sequence.tracks[row], &clip, false, false);
             }
         }
@@ -1182,6 +1268,15 @@ impl Timeline {
                 ui.separator();
                 if track.props_of(clip.id).is_some_and(|p| p.title.is_some()) && ui.button("Edit text").clicked() {
                     self.edit_title = true;
+                    ui.close();
+                }
+                let merge = ui.button("Merge the selected clips into one");
+                let tip = "Makes one finished clip of the selected clips as they look and sound now (their effects, \
+                           transitions and colour in it), puts it in their place and among the assets, to be used \
+                           again. The clips themselves are gone from the timeline then; undo brings them back. \
+                           Select several first (Shift+click, or drag a box); with one, that one is made final.";
+                if merge.on_hover_text(tip).clicked() {
+                    self.merge_request = true;
                     ui.close();
                 }
                 for (action, label) in [
@@ -2806,6 +2901,18 @@ impl Timeline {
         Some((track.clone(), clip))
     }
 
+    /// The selected clips that still are where they were selected, with their tracks.
+    pub fn selected_clips(&self, sequence: &Sequence) -> Vec<(Arc<Track>, Clip)> {
+        self.selection
+            .iter()
+            .filter_map(|sel| {
+                let track = sequence.tracks.iter().find(|t| t.id == sel.track)?;
+                let clip = track.clips.get(sel.start).filter(|c| c.id == sel.id)?;
+                Some((track.clone(), clip))
+            })
+            .collect()
+    }
+
     /// The first selected clip that is on a video track.
     pub fn selected_picture(&self, sequence: &Sequence) -> Option<(Arc<Track>, Clip)> {
         self.selection.iter().find_map(|sel| {
@@ -4061,6 +4168,68 @@ mod tests {
         // Both tails go on from source frame 100: 200 frames at half speed.
         assert_eq!((picture.start, picture.src_in), (200, 100));
         assert_eq!((sound.start, sound.src_in), (200 * 800, 100 * 800));
+    }
+
+    #[test]
+    fn a_change_of_speed_changes_the_length_and_what_follows_moves_along() {
+        let (_dir, mut session) = session();
+        assert_eq!(layout(&session), (vec![(0, 600), (600, 600)], vec![(0, 600), (600, 600)]));
+        let ids = |session: &Session| {
+            let track = &session.project().sequences[0].tracks[0];
+            (track.id, track.clips.iter().map(|c| c.id).collect::<Vec<_>>())
+        };
+        let (track, clips) = ids(&session);
+        let speed = |session: &Session, row: usize, nth: usize| {
+            let track = &session.project().sequences[0].tracks[row];
+            let clip = track.clips.iter().nth(nth).unwrap();
+            track.props_of(clip.id).map_or((1, 1), |p| p.speed)
+        };
+        // Twice as fast: half as long, picture and sound, and the second take moves up.
+        Timeline::respeed(&mut session, track, clips[0], 200, true, None).unwrap();
+        assert_eq!(layout(&session), (vec![(0, 300), (300, 600)], vec![(0, 300), (300, 600)]));
+        assert_eq!((speed(&session, 0, 0), speed(&session, 1, 0)), ((2, 1), (2, 1)));
+        // It still plays the same stretch of its source.
+        let played = |session: &Session| {
+            let track = &session.project().sequences[0].tracks[0];
+            let clip = track.clips.iter().next().unwrap();
+            track.props_of(clip.id).unwrap().source_offset(clip.len)
+        };
+        assert_eq!(played(&session), 600);
+        // One step back takes all of it back.
+        session.undo().unwrap();
+        assert_eq!(layout(&session), (vec![(0, 600), (600, 600)], vec![(0, 600), (600, 600)]));
+        // Half as fast: twice as long, and what follows makes room.
+        Timeline::respeed(&mut session, track, clips[0], 50, true, None).unwrap();
+        assert_eq!(layout(&session), (vec![(0, 1200), (1200, 600)], vec![(0, 1200), (1200, 600)]));
+        assert_eq!(played(&session), 600);
+        session.undo().unwrap();
+        // Without what follows moving: faster leaves a gap, slower has no room and says so.
+        Timeline::respeed(&mut session, track, clips[0], 400, false, None).unwrap();
+        assert_eq!(layout(&session), (vec![(0, 150), (600, 600)], vec![(0, 150), (600, 600)]));
+        session.undo().unwrap();
+        assert!(Timeline::respeed(&mut session, track, clips[0], 50, false, None).is_err());
+        assert_eq!(layout(&session), (vec![(0, 600), (600, 600)], vec![(0, 600), (600, 600)]));
+    }
+
+    #[test]
+    fn the_speed_of_one_clip_of_a_group_is_that_of_all_of_them() {
+        let (_dir, mut session) = session();
+        let project = session.project().clone();
+        let seq = project.sequences[0].id;
+        let track = project.sequences[0].tracks[0].clone();
+        let clips: Vec<Clip> = track.clips.iter().collect();
+        // Both pictures in one group.
+        let grouped = ClipProps { group: 7, ..ClipProps::default() };
+        for clip in &clips {
+            let op = Op::SetClipProps { seq, track: track.id, clip: clip.id, props: Some(Box::new(grouped.clone())) };
+            session.apply(op, None).unwrap();
+        }
+        // The speed of the first is set: both are half as long, back to back, with their sound.
+        Timeline::respeed(&mut session, track.id, clips[0].id, 200, true, None).unwrap();
+        assert_eq!(layout(&session), (vec![(0, 300), (300, 300)], vec![(0, 300), (300, 300)]));
+        // And one step back for both.
+        session.undo().unwrap();
+        assert_eq!(layout(&session), (vec![(0, 600), (600, 600)], vec![(0, 600), (600, 600)]));
     }
 
     #[test]

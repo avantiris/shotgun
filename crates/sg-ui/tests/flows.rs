@@ -502,6 +502,48 @@ fn a_push_between_two_cameras_asks_where_the_person_is_and_follows_them() {
 }
 
 #[test]
+fn selected_clips_are_merged_into_one_finished_clip_that_takes_their_place() {
+    let mut harness = editor();
+    place(&mut harness, "first take");
+    harness.key_press(Key::End);
+    place(&mut harness, "second take");
+    let pictures = |harness: &Harness<'_, App>| -> Vec<(u128, i64, i64)> {
+        let project = harness.state().shell.session().unwrap().project().clone();
+        project.sequences[0].tracks[0].clips.iter().map(|c| (c.asset.0, c.start, c.len)).collect()
+    };
+    let before = pictures(&harness);
+    assert_eq!(before.len(), 2);
+    // Everything selected; the menu of a clip has the merge.
+    harness.key_press_modifiers(Modifiers::CTRL, Key::A);
+    harness.run_steps(2);
+    let on_first = on_timeline(&harness, 20.0, 0);
+    pointer(&mut harness, on_first, egui::PointerButton::Secondary);
+    click(&mut harness, "Merge the selected clips into one");
+    harness.run_steps(2);
+    // The application is asked to render them alone, from their first frame to their last.
+    let asked = harness.state().commands.iter().find_map(|c| match c {
+        Command::Merge { project, range, name, .. } => Some((project.clone(), *range, name.clone())),
+        _ => None,
+    });
+    let (alone, range, name) = asked.expect("the merge was asked for");
+    assert_eq!((range.0, name.as_str()), (0, "merged 1"));
+    assert!(range.1 >= before[1].1 + before[1].2);
+    assert_eq!(alone.sequences[0].tracks[0].clips.iter().count(), 2);
+    assert_eq!(pictures(&harness), before, "nothing changes until it is made");
+    // It arrives under that name: the clips go, it takes their place, picture and sound.
+    let root = harness.state().root.clone();
+    let merged = take(9, &name);
+    harness.state_mut().shell.import_event(ImportEvent::Usable { job: 9, root, asset: Box::new(merged) });
+    harness.run_steps(2);
+    let after = pictures(&harness);
+    assert_eq!(after.len(), 1);
+    assert_eq!((after[0].0, after[0].1), (9, 0));
+    assert_eq!(clips(&harness, 1).len(), 1, "one sound clip in the place of two");
+    assert!(harness.query_by_label_contains("is in the place of the clips it was made of").is_some());
+    assert_eq!(harness.state().shell.error_shown(), None);
+}
+
+#[test]
 fn a_track_is_given_a_colour_in_its_menu() {
     let mut harness = editor();
     let colour = |harness: &Harness<'_, App>| {

@@ -301,6 +301,26 @@ impl ClipProps {
         [&mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity, &mut self.ramp]
     }
 
+    /// These properties with what was changed from `before` to `after` on
+    /// another clip changed here too (feedback F20.1: what is set on one
+    /// clip of a group goes for all of them). Only what is an effect:
+    /// not the title, the transition into the clip, its group, or its
+    /// speed (which changes its length and is done by the timeline).
+    pub fn carried(&self, before: &ClipProps, after: &ClipProps) -> ClipProps {
+        let mut mine = self.clone();
+        macro_rules! carry {
+            ($($field:ident),*) => {$(
+                if before.$field != after.$field {
+                    mine.$field = after.$field.clone();
+                }
+            )*};
+        }
+        carry!(
+            x, y, scale, rotation, opacity, crop, gain_db, fade_in, fade_out, ramp, exposure, warmth, stabilise, blend
+        );
+        mine
+    }
+
     pub fn speed_valid(&self) -> bool {
         self.speed.0 > 0 && self.speed.1 > 0
     }
@@ -392,6 +412,25 @@ mod tests {
         let sparse: ClipProps = serde_json::from_str(r#"{"opacity":{"value":0.5}}"#).unwrap();
         assert_eq!(sparse.opacity.value, 0.5);
         assert_eq!(sparse.scale.value, 1.0);
+    }
+
+    #[test]
+    fn what_changed_on_one_clip_is_carried_to_another_and_nothing_else() {
+        let before = ClipProps { exposure: 0.2, ..ClipProps::default() };
+        let after = ClipProps {
+            scale: Param::constant(1.5),
+            opacity: Param::constant(0.8),
+            speed: (2, 1),
+            group: 3,
+            ..before.clone()
+        };
+        // Another clip with settings of its own: the two that changed are taken, the rest stays its own.
+        let other = ClipProps { exposure: -0.5, x: Param::constant(0.1), group: 9, ..ClipProps::default() };
+        let carried = other.carried(&before, &after);
+        assert_eq!((carried.scale.value, carried.opacity.value), (1.5, 0.8));
+        assert_eq!((carried.exposure, carried.x.value, carried.group, carried.speed), (-0.5, 0.1, 9, (1, 1)));
+        // Nothing changed: nothing carried.
+        assert_eq!(other.carried(&before, &before), other);
     }
 
     #[test]

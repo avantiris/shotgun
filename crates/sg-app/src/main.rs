@@ -156,6 +156,12 @@ enum UserEvent {
         id: AssetId,
         result: Result<(u8, bool), String>,
     },
+    /// One clip was made of a selection: where it is.
+    Merged {
+        root: PathBuf,
+        name: String,
+        result: Result<PathBuf, String>,
+    },
     /// The person was looked for on both sides of a cut, for its push.
     Push {
         root: PathBuf,
@@ -734,6 +740,57 @@ impl App {
                             label: asset.label.clone(),
                             result,
                         });
+                    });
+                    if spawned.is_err() {
+                        self.pending_jobs -= 1;
+                    }
+                }
+                Command::Merge { root, project, range, name } => {
+                    let Some(gfx) = &self.gfx else { continue };
+                    // (Plugins sound as they are set now, as in an export.)
+                    let plugged =
+                        project.sequences.first().is_some_and(|s| s.tracks.iter().any(|t| !t.plugins.is_empty()));
+                    if let (true, Some(player)) = (plugged, &self.player) {
+                        player.save_plugins();
+                    }
+                    let (device, queue) = gfx.device();
+                    self.pending_jobs += 1;
+                    self.local_jobs += 1;
+                    let job = u64::MAX - self.local_jobs;
+                    let cancel = sg_media::Cancel::new();
+                    self.local_cancels.insert(job, cancel.clone());
+                    let spawned = std::thread::Builder::new().name("sg-merge".into()).spawn(move || {
+                        let mut last = ("", -1i32);
+                        let mut progress = |stage: &'static str, fraction: f32| {
+                            let step = (stage, (fraction * 100.0) as i32);
+                            if step != last {
+                                last = step;
+                                let event =
+                                    ImportEvent::Progress { job, label: name.clone(), stage, fraction: Some(fraction) };
+                                let _ = proxy.send_event(UserEvent::Import(event));
+                            }
+                        };
+                        // Rendered as the export renders the sequence as it is, then kept
+                        // with the project's own files instead of among its exports.
+                        let made = sg_export::Job {
+                            root: root.clone(),
+                            project,
+                            preset: sg_export::Preset::Master,
+                            range: Some(range),
+                        };
+                        let result = sg_export::export(&made, &device, &queue, &cancel, &mut progress)
+                            .map_err(|e| e.to_string())
+                            .and_then(|done| {
+                                let folder = root.join(".shotgun/cache/merged");
+                                let ending = done.path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+                                let kept = folder.join(format!("{name}.{ending}"));
+                                std::fs::create_dir_all(&folder)
+                                    .and_then(|()| std::fs::rename(&done.path, &kept))
+                                    .map(|()| kept)
+                                    .map_err(|e| e.to_string())
+                            });
+                        let _ = proxy.send_event(UserEvent::Import(ImportEvent::Finished { job }));
+                        let _ = proxy.send_event(UserEvent::Merged { root, name, result });
                     });
                     if spawned.is_err() {
                         self.pending_jobs -= 1;
@@ -1555,6 +1612,28 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Voice { root, track, style, result, fitted, beside } => {
                 self.shell.heard_beside(beside);
                 self.shell.voice_measured(&root, track, style, result, fitted);
+                self.job_done();
+            }
+            UserEvent::Merged { root, name, result } => {
+                let here = self.shell.session().is_some_and(|session| session.root == root);
+                match result {
+                    Ok(path) if !here => {
+                        self.shell.notify(format!(
+                            "\"{name}\" was made after its project was closed. The file is {}.",
+                            path.display()
+                        ));
+                    }
+                    Ok(path) => {
+                        let commands = self.shell.incoming(sg_ui::Incoming::Paths(vec![path]));
+                        self.run_commands(commands);
+                    }
+                    Err(e) => {
+                        self.shell.merge_failed(&name);
+                        if e != "cancelled" {
+                            self.shell.report_error(format!("The clips could not be merged: {e}"));
+                        }
+                    }
+                }
                 self.job_done();
             }
             UserEvent::Push { root, at, result } => {

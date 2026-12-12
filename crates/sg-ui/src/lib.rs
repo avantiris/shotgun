@@ -193,6 +193,15 @@ pub enum Command {
         track: sg_core::TrackId,
         clip: sg_core::ClipId,
     },
+    /// Make one finished clip of what `project` holds (the selected clips
+    /// alone) between the frames of `range`; the file is then taken in like
+    /// a dropped one, and [`Shell::merge_failed`] is told if it could not be made.
+    Merge {
+        root: PathBuf,
+        project: Arc<sg_core::Project>,
+        range: (i64, i64),
+        name: String,
+    },
     /// Read which models change a clip by a sentence (the file of this
     /// machine); answered with [`Shell::ai_services_loaded`].
     LoadAiServices,
@@ -413,6 +422,8 @@ pub enum DevStep {
     Preset(String),
     /// A push on the cut at the start of the selected clip.
     Push,
+    /// Make the selected clips into one finished clip.
+    Merge,
     /// The selected clip played in this many frames.
     Through(i64),
     /// Make the selected clip's sky transparent.
@@ -463,6 +474,8 @@ pub struct Shell {
     takes: Vec<(PathBuf, i64)>,
     /// Clips that wait for a part of their video made anew.
     parts: Vec<PendingPart>,
+    /// Selections that wait for the one clip made of them.
+    merges: Vec<PendingMerge>,
     /// The window in which a clip is changed by a sentence, while it is open.
     ai: Option<ai_panel::AiPanel>,
     /// Which models there are for that (`None`: being read), and the file they are written in.
@@ -654,6 +667,11 @@ impl Shell {
                 if let Some(path) = self.editor.clip_panel.font_import.take() {
                     commands.push(Command::ImportFont { root: root.clone(), path });
                 }
+                if let Some((track, clip, percent, follow, group)) = self.editor.clip_panel.retime_request.take()
+                    && let Err(e) = crate::timeline::Timeline::respeed(session, track, clip, percent, follow, group)
+                {
+                    self.error = Some(e.to_string());
+                }
                 if let Some((track, clip, frames, follow)) = self.editor.clip_panel.through_request.take() {
                     let project = session.project().clone();
                     if let Some(sequence) = project.sequences.first()
@@ -672,6 +690,9 @@ impl Shell {
                 }
                 if std::mem::take(&mut self.editor.clip_panel.fonts_request) {
                     commands.push(Command::LoadFonts { root: root.clone() });
+                }
+                if std::mem::take(&mut self.editor.timeline.merge_request) {
+                    commands.extend(self.ask_for_merge());
                 }
                 if let Some((track, clip)) = self.editor.timeline.sky_request.take() {
                     commands.extend(self.ask_for_part(track, clip, Part::NoSky));
@@ -1363,6 +1384,7 @@ impl Shell {
                     None => self.error = Some("through: no clip of a video is selected".to_owned()),
                 }
             }
+            DevStep::Merge => self.editor.timeline.merge_request = true,
             DevStep::Push => {
                 let done = (|| {
                     let session = self.session.as_mut()?;
@@ -2148,6 +2170,7 @@ impl Shell {
         }
         // A recorded take goes where it was played; anything else where it was dropped.
         if let Some(id) = placed
+            && !self.place_merged(id)
             && !self.place_part(id)
             && !self.place_take(id)
         {
@@ -2160,6 +2183,18 @@ impl Shell {
             self.editor.assets.set_poster(ctx, id, rgba);
         }
     }
+}
+
+/// Selected clips that wait for the one clip made of them: its name as
+/// an asset, the clips, where it goes (the row of the topmost picture
+/// among them and the frame they begin at), and whether sound is in it.
+struct PendingMerge {
+    name: String,
+    clips: Vec<(sg_core::TrackId, sg_core::ClipId)>,
+    row: Option<usize>,
+    start: i64,
+    sound: bool,
+    picture: bool,
 }
 
 /// How the part of a video that a clip shows is made anew.
@@ -3043,6 +3078,110 @@ impl Shell {
             }
             Err(e) => self.error = Some(format!("The file could not be written: {e}.")),
         }
+    }
+
+    /// The selected clips are to become one finished clip (feedback
+    /// F20.3): what they show and sound like together is rendered as the
+    /// export would render it (a job), and when the file arrives it takes
+    /// their place.
+    fn ask_for_merge(&mut self) -> Option<Command> {
+        let session = self.session.as_mut()?;
+        let project = session.project().clone();
+        let sequence = project.sequences.first()?;
+        let chosen = self.editor.timeline.selected_clips(sequence);
+        if chosen.is_empty() {
+            self.error = Some("Select the clips to merge first.".to_owned());
+            return None;
+        }
+        let frames = |track: &sg_core::Track, units: i64| match track.kind {
+            sg_core::TrackKind::Video => units,
+            sg_core::TrackKind::Audio => sequence.rate.samples_to_frames(units, 48_000),
+        };
+        let start = chosen.iter().map(|(t, c)| frames(t, c.start)).min()?;
+        let end =
+            chosen.iter().map(|(t, c)| frames(t, c.end()) + i64::from(t.kind == sg_core::TrackKind::Audio)).max()?;
+        let is = |kind| chosen.iter().any(|(t, _)| t.kind == kind);
+        let (picture, sound) = (is(sg_core::TrackKind::Video), is(sg_core::TrackKind::Audio));
+        // The project with nothing on its timeline but the chosen clips.
+        let mut others = Vec::new();
+        for track in sequence.tracks.iter() {
+            for clip in track.clips.iter().filter(|c| !chosen.iter().any(|(t, x)| t.id == track.id && x.id == c.id)) {
+                others.push(Op::RemoveClip { seq: sequence.id, track: track.id, start: clip.start });
+            }
+        }
+        let alone = match sg_core::apply(&project, &Op::Batch(others)) {
+            Ok((alone, _)) => alone,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return None;
+            }
+        };
+        let taken =
+            |name: &str| project.assets.values().any(|a| a.label == name) || self.merges.iter().any(|m| m.name == name);
+        let name = (1..).map(|n| format!("merged {n}")).find(|name| !taken(name))?;
+        let row = sequence.tracks.iter().position(|t| {
+            let wanted = if picture { sg_core::TrackKind::Video } else { sg_core::TrackKind::Audio };
+            t.kind == wanted && chosen.iter().any(|(x, _)| x.id == t.id)
+        });
+        self.merges.push(PendingMerge {
+            name: name.clone(),
+            clips: chosen.iter().map(|(t, c)| (t.id, c.id)).collect(),
+            row,
+            start,
+            sound,
+            picture,
+        });
+        session.notice = Some(format!(
+            "What is selected ({} clips) is being made into one clip (\"{name}\"): see the jobs above the assets. It takes their place when it is done.",
+            chosen.len()
+        ));
+        Some(Command::Merge { root: session.root.clone(), project: alone, range: (start, end), name })
+    }
+
+    /// An asset arrived: if it is the one clip made of a selection, the
+    /// selected clips go and it takes their place. True if it was one.
+    fn place_merged(&mut self, id: AssetId) -> bool {
+        let Some(session) = &mut self.session else { return false };
+        let Some(asset) = session.project().assets.get(&id).cloned() else { return false };
+        let Some(at) = self.merges.iter().position(|pending| pending.name == asset.label) else { return false };
+        let pending = self.merges.remove(at);
+        let project = session.project().clone();
+        let Some(sequence) = project.sequences.first() else { return true };
+        // The clips as they are now (those that are still there).
+        let mut removes = Vec::new();
+        for (track, clip) in &pending.clips {
+            if let Some(on) = sequence.track(*track)
+                && let Some(found) = on.clips.iter().find(|c| c.id == *clip)
+            {
+                removes.push(Op::RemoveClip { seq: sequence.id, track: *track, start: found.start });
+            }
+        }
+        let group = session.new_group();
+        let only = match (pending.picture, pending.sound) {
+            (true, false) => Some(sg_core::TrackKind::Video),
+            (false, true) => Some(sg_core::TrackKind::Audio),
+            _ => None,
+        };
+        let placed = session
+            .apply(Op::Batch(removes), Some(group))
+            .and_then(|()| session.drop_asset(&asset, pending.start, pending.row, only));
+        match placed {
+            Ok(_) => {
+                self.editor.timeline.select_dropped(session, asset.id, pending.start);
+                session.notice = Some(format!(
+                    "\"{}\" is in the place of the clips it was made of, and among the assets to use again. Undo \
+                     (twice) brings the clips back.",
+                    asset.label
+                ));
+            }
+            Err(e) => self.error = Some(format!("{}: {e}. It is among the assets.", asset.label)),
+        }
+        true
+    }
+
+    /// The one clip of a selection could not be made: nothing waits for it any more.
+    pub fn merge_failed(&mut self, name: &str) {
+        self.merges.retain(|pending| pending.name != name);
     }
 
     /// The window for changing a clip by a sentence opens, and which
