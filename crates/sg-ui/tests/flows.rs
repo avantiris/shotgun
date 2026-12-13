@@ -727,6 +727,125 @@ fn a_title_is_added_and_its_text_edited() {
 }
 
 #[test]
+fn a_title_dragged_to_another_track_is_still_that_title() {
+    let mut harness = editor();
+    click(&mut harness, "+ Video");
+    harness.key_press(Key::T);
+    harness.run_steps(3);
+    harness.event(egui::Event::Text("Hello".to_owned()));
+    harness.run_steps(3);
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    let titles = |harness: &Harness<'_, App>| -> Vec<(usize, String)> {
+        let project = harness.state().shell.session().unwrap().project().clone();
+        let tracks = project.sequences[0].tracks.iter().enumerate();
+        tracks
+            .flat_map(|(row, t)| {
+                t.clips
+                    .iter()
+                    .map(|c| (row, t.props_of(c.id).and_then(|p| p.title.clone()).map_or(String::new(), |t| t.text)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let before = titles(&harness);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0].1, "Hello");
+    // To the other video row (rows 0 and 1 are the two video tracks).
+    let (from, to) = (before[0].0, 1 - before[0].0);
+    let grab = on_timeline(&harness, 8.0, from);
+    let drop = on_timeline(&harness, 8.0, to);
+    drag(&mut harness, grab, drop);
+    assert_eq!(titles(&harness), vec![(to, "Hello".to_owned())]);
+    // Nothing of it is left behind on the track it came from.
+    let project = harness.state().shell.session().unwrap().project().clone();
+    assert!(project.sequences[0].tracks[from].props.is_empty());
+    // One undo step brings it back, text and all.
+    harness.key_press(Key::Z);
+    harness.run_steps(3);
+    assert_eq!(titles(&harness), vec![(from, "Hello".to_owned())]);
+}
+
+#[test]
+fn ctrl_a_in_a_text_field_selects_its_text_not_the_clips() {
+    let mut harness = editor();
+    place(&mut harness, "first take");
+    harness.key_press(Key::T);
+    harness.run_steps(3);
+    let text = |harness: &Harness<'_, App>| {
+        let project = harness.state().shell.session().unwrap().project().clone();
+        let tracks = project.sequences[0].tracks.iter();
+        tracks.flat_map(|t| t.props.values().filter_map(|p| p.title.clone()).collect::<Vec<_>>()).next().map(|t| t.text)
+    };
+    // (As the window system reports Ctrl on Linux: the "command" key too.)
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    harness.event(egui::Event::Text("Hello there".to_owned()));
+    harness.run_steps(3);
+    assert_eq!(text(&harness).as_deref(), Some("Hello there"));
+    // Ctrl+A, then typing: the whole text is replaced.
+    harness.key_press_modifiers(ctrl, Key::A);
+    harness.run_steps(3);
+    harness.event(egui::Event::Text("New".to_owned()));
+    harness.run_steps(3);
+    assert_eq!(text(&harness).as_deref(), Some("New"));
+    // Ctrl+Left and Shift+Home are the text's too: back over the word, select to the start, type.
+    harness.event(egui::Event::Text(" words".to_owned()));
+    harness.run_steps(2);
+    harness.key_press_modifiers(ctrl, Key::ArrowLeft);
+    harness.run_steps(2);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::Home);
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("Two".to_owned()));
+    harness.run_steps(3);
+    assert_eq!(text(&harness).as_deref(), Some("Twowords"));
+    // Out of the field, Ctrl+A selects the clips again (X then removes them all).
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    harness.key_press_modifiers(ctrl, Key::A);
+    harness.run_steps(3);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    harness.run_steps(3);
+    assert!(tracks(&harness).iter().all(|t| t.2 == 0));
+}
+
+#[test]
+fn shift_s_stops_the_picture_at_the_playhead_and_the_still_part_is_any_length() {
+    let mut harness = editor();
+    place(&mut harness, "first take");
+    playhead(&mut harness, 300);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::S);
+    harness.run_steps(3);
+    // The picture is cut there; the sound plays on in one piece.
+    assert_eq!((clips(&harness, 0), clips(&harness, 1)), (vec![(0, 300), (300, 300)], vec![(0, 480_000)]));
+    let held = |harness: &Harness<'_, App>| -> Vec<(i64, bool)> {
+        let project = harness.state().shell.session().unwrap().project().clone();
+        let track = &project.sequences[0].tracks[0];
+        track.clips.iter().map(|c| (c.src_in, track.props_of(c.id).is_some_and(|p| p.hold))).collect()
+    };
+    // The second part begins on the picture under the playhead and stays on it.
+    assert_eq!(held(&harness), vec![(0, false), (300, true)]);
+    // Its end is pulled past where the take ends (600 frames): a still is as long as wanted.
+    let rect = harness.get_by_label("Timeline").rect();
+    let frames_per_point = 1200.0 / (rect.width() - 120.0);
+    let edge = on_timeline(&harness, 600.0 / frames_per_point - 2.0, 0);
+    drag(&mut harness, edge, edge + vec2(150.0, 0.0));
+    let picture = clips(&harness, 0);
+    assert!(picture[1].0 == 300 && picture[1].1 > 400, "{picture:?}");
+    assert_eq!(held(&harness)[1], (300, true));
+    // Shift+S on the still part: it moves again.
+    playhead(&mut harness, 400);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::S);
+    harness.run_steps(3);
+    assert_eq!(held(&harness)[1], (300, false));
+    // Three undos: moving again, the pull, the stop.
+    for _ in 0..3 {
+        harness.key_press(Key::Z);
+        harness.run_steps(2);
+    }
+    assert_eq!((clips(&harness, 0), held(&harness)), (vec![(0, 600)], vec![(0, false)]));
+}
+
+#[test]
 fn the_add_popover_imports_a_link_as_sound_only() {
     let mut harness = editor();
     harness.key_press_modifiers(Modifiers::CTRL, Key::Q);

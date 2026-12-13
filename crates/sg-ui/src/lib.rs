@@ -1076,6 +1076,7 @@ impl Shell {
             Action::ToEnd => commands.push(Command::Transport(Transport::Seek(i64::MAX))),
             Action::InsertAsset => self.insert_selected(None, commands),
             Action::Split
+            | Action::Freeze
             | Action::RippleStart
             | Action::RippleEnd
             | Action::RippleDelete

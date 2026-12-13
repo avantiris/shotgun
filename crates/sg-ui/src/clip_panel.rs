@@ -371,7 +371,20 @@ impl ClipPanel {
         } else {
             changed |= value_row(ui, "Volume", &mut props.gain_db, at, -60.0..=24.0, 0.1, " dB");
         }
-        if props.title.is_none() {
+        if video && props.title.is_none() {
+            ui.horizontal(|ui| {
+                ui.add_sized([84.0, 16.0], egui::Label::new(""));
+                changed |= ui
+                    .checkbox(&mut props.hold, "Picture stands still")
+                    .on_hover_text(
+                        "The clip shows the one picture it begins on for as long as it is; its edges can be \
+                         pulled to any length. Shift+S at the playhead stops a clip there: what comes after \
+                         the playhead becomes such a clip.",
+                    )
+                    .changed();
+            });
+        }
+        if props.title.is_none() && !props.hold {
             let mut respeed = None;
             ui.horizontal_wrapped(|ui| {
                 ui.add_sized(
@@ -416,7 +429,7 @@ impl ClipPanel {
                 return;
             }
         }
-        if video && props.title.is_none() {
+        if video && props.title.is_none() && !props.hold {
             ui.horizontal(|ui| {
                 ui.add_sized([84.0, 16.0], egui::Label::new(""));
                 changed |= ui

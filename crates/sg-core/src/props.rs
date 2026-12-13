@@ -254,6 +254,10 @@ pub struct ClipProps {
     /// pictures and stutters.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub blend: bool,
+    /// The picture stands still (feedback F21.3): the clip shows the one
+    /// source picture it begins on for its whole length, however long.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
     /// How the picture arrives from the clip before it on the track.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
@@ -287,6 +291,7 @@ impl Default for ClipProps {
             transition: None,
             stabilise: false,
             blend: false,
+            hold: false,
             exposure: 0.0,
             warmth: 0.0,
             group: 0,
@@ -327,6 +332,9 @@ impl ClipProps {
 
     /// Source units consumed after `elapsed` timeline units at this speed.
     pub fn source_offset(&self, elapsed: i64) -> i64 {
+        if self.hold {
+            return 0;
+        }
         let (num, den) = if self.speed_valid() { self.speed } else { (1, 1) };
         if !self.ramp.is_animated() && self.ramp.value == 1.0 {
             // No ramp: exact integer arithmetic.

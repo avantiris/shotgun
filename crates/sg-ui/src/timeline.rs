@@ -1284,6 +1284,7 @@ impl Timeline {
                     (Action::KeyframeRemove, "Remove the keyframe here"),
                     (Action::Transition, "Whip-pan on this clip's cut"),
                     (Action::Blackout, "Black on this clip's cut"),
+                    (Action::Freeze, "Picture stands still from the playhead"),
                     (Action::Group, "Group the selected clips, or ungroup"),
                     (Action::Delete, "Delete clip"),
                 ] {
@@ -1843,6 +1844,16 @@ impl Timeline {
                 removes.push(Op::SetClipNotes { seq, track: target.id, clip: clip.id, notes: Some(Vec::clone(notes)) });
                 removes.push(Op::SetClipNotes { seq, track: track.id, clip: clip.id, notes: None });
             }
+            // So do its settings: a title is nothing but them (feedback
+            // F21.1: moved to another track it was an empty clip, its
+            // text gone, and any other clip lost its speed and its place).
+            if target.id != track.id
+                && let Some(props) = track.props_of(clip.id)
+            {
+                let (seq, props) = (sequence.id, Some(Box::new(ClipProps::clone(props))));
+                removes.push(Op::SetClipProps { seq, track: target.id, clip: clip.id, props });
+                removes.push(Op::SetClipProps { seq, track: track.id, clip: clip.id, props: None });
+            }
             inserts.push((target.id, moved));
         }
         if fits && covers {
@@ -1885,19 +1896,22 @@ impl Timeline {
             let lane = Lane::of(track, sequence);
             let at = lane.units(frame.max(0));
             let unit = lane.units(1).max(1);
-            let source_len = project.assets.get(&clip.asset).and_then(|a| asset_len(a, lane));
+            // A picture that stands still is any length, and stays the same picture.
+            let held = track.props_of(clip.id).is_some_and(|p| p.hold);
+            let source_len = project.assets.get(&clip.asset).and_then(|a| asset_len(a, lane)).filter(|_| !held);
             let trimmed = match edge {
                 Edge::Start => {
                     // Not past the end, not before the source's first frame,
                     // not into the neighbour on the left.
                     let floor =
                         if ripple { i64::MIN } else { track.clips.last_before(clip.start).map_or(0, |p| p.end()) };
-                    let new_start = at.clamp((clip.start - clip.src_in).max(floor).max(0), clip.end() - unit);
+                    let first = if held { i64::MIN } else { clip.start - clip.src_in };
+                    let new_start = at.clamp(first.max(floor).max(0), clip.end() - unit);
                     let cut = new_start - clip.start;
                     Clip {
                         start: if ripple { clip.start } else { new_start },
                         len: clip.len - cut,
-                        src_in: clip.src_in + cut,
+                        src_in: clip.src_in + if held { 0 } else { cut },
                         ..clip
                     }
                 }
@@ -2176,6 +2190,13 @@ impl Timeline {
                     // In a group: a light bar down the clip's left edge.
                     if track.props_of(clip.id).is_some_and(|p| p.group != 0) && x1 - x0 >= 6.0 {
                         instances.push(Instance::new(quad(x0, y0 + 2.0, x0 + 2.5, y1 - 2.0), theme::TEXT, 0.0, 0.0));
+                    }
+                    // Standing still: the two bars of a pause sign in its top right corner.
+                    if track.props_of(clip.id).is_some_and(|p| p.hold) && x1 - x0 >= 16.0 {
+                        for bar in [9.0, 5.0] {
+                            let mark = quad(x1 - bar, y0 + 4.0, x1 - bar + 2.0, y0 + 11.0);
+                            instances.push(Instance::new(mark, theme::BG, 0.0, 0.0));
+                        }
                     }
                     // The volume line: pulled up or down to make the clip louder or quieter.
                     if track.kind == TrackKind::Audio && row_h >= GAIN_MIN_ROW && x1 - x0 >= GAIN_MIN_WIDTH {
@@ -2509,6 +2530,61 @@ impl Timeline {
                 }
                 self.selection.clear();
             }
+            Action::Freeze => {
+                // The moving pictures under the playhead (the selected ones, if any are).
+                let under: Vec<(Arc<Track>, Clip)> = sequence
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Video)
+                    .filter_map(|t| t.clips.at(playhead).map(|c| (t.clone(), c)))
+                    .filter(|(t, c)| {
+                        t.props_of(c.id).is_none_or(|p| p.title.is_none())
+                            && project
+                                .assets
+                                .get(&c.asset)
+                                .and_then(|a| a.video.as_ref())
+                                .is_some_and(|v| !v.is_still())
+                    })
+                    .collect();
+                let chosen: Vec<(Arc<Track>, Clip)> =
+                    under.iter().filter(|(t, c)| self.is_selected(t.id, c)).cloned().collect();
+                let targets = if chosen.is_empty() { under } else { chosen };
+                if targets.is_empty() {
+                    *error = Some("There is no moving picture under the playhead to stop.".to_owned());
+                }
+                for (track, clip) in targets {
+                    let mut props = track.props_of(clip.id).map(|p| ClipProps::clone(p)).unwrap_or_default();
+                    let stored = |props: ClipProps| (props != ClipProps::default()).then(|| Box::new(props));
+                    if props.hold || playhead == clip.start {
+                        // On a part that stands still: it moves again. On a clip's first picture: all of it stands.
+                        props.hold = !props.hold;
+                        ops.push(Op::SetClipProps { seq, track: track.id, clip: clip.id, props: stored(props) });
+                        continue;
+                    }
+                    // The part from here on becomes a clip of its own that
+                    // begins on this picture and stays on it. The sound goes on.
+                    let right = session.new_clip_id();
+                    let lane = Lane::of(&track, &sequence);
+                    let mut split = split_ops(seq, &track, lane, &clip, playhead, right, None);
+                    let mut marked = false;
+                    for op in &mut split {
+                        if let Op::SetClipProps { clip, props, .. } = op
+                            && *clip == right
+                        {
+                            let mut held = props.take().map_or_else(ClipProps::default, |p| *p);
+                            held.hold = true;
+                            *props = Some(Box::new(held));
+                            marked = true;
+                        }
+                    }
+                    if !marked {
+                        let held = Some(Box::new(ClipProps { hold: true, ..ClipProps::default() }));
+                        split.push(Op::SetClipProps { seq, track: track.id, clip: right, props: held });
+                    }
+                    ops.extend(split);
+                }
+                self.selection.clear();
+            }
             Action::RippleStart | Action::RippleEnd => {
                 let targets = self.targets(&sequence, playhead);
                 let mut removed_frames = 0;
@@ -2517,7 +2593,9 @@ impl Timeline {
                     let at = lane.units(playhead);
                     let (kept, cut) = if action == Action::RippleStart {
                         let cut = at - clip.start;
-                        (Clip { len: clip.len - cut, src_in: clip.src_in + cut, ..*clip }, cut)
+                        // (A picture that stands still stays the same picture.)
+                        let held = track.props_of(clip.id).is_some_and(|p| p.hold);
+                        (Clip { len: clip.len - cut, src_in: clip.src_in + if held { 0 } else { cut }, ..*clip }, cut)
                     } else {
                         (Clip { len: at - clip.start, ..*clip }, clip.end() - at)
                     };

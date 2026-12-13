@@ -231,8 +231,11 @@ the lines it did not understand. Labels on buttons that mention a key
 ("Keyframe (F)") still show the built-in key. Automated runs never write
 the file and `scripts/run-hidden.sh` points them away from the user's.
 
-Rule for text fields: while one has focus, keys without Ctrl go to the text;
-Ctrl bindings and Esc keep working.
+Rule for text fields: while one has focus, keys without Ctrl go to the text,
+and so do the keys every text field knows with Ctrl (feedback F21.2): A
+(select all), C, X, V, Z and Y (undo and redo of the typing), the arrows,
+Home, End, Backspace and Delete (by words). Other Ctrl bindings (Ctrl + S,
+Ctrl + N in the library) and Esc keep working.
 
 ## Editing rules from feedback round 10 (2026-12-12)
 
@@ -262,3 +265,22 @@ Agreed (F20.1 to F20.3); how each is done is `PROPOSED`.
   black there, not transparent.
 - A right click on a clip that is selected keeps the others selected
   with it.
+
+## Editing rules from feedback round 11 (2026-12-13)
+
+Agreed (F21.1, F21.2 above, F21.3); how each is done is `PROPOSED`.
+
+- **A clip dragged to another track takes all its settings along**: a
+  title its text, any clip its speed, place, size, fades, keyframes and
+  group.
+- **Shift + S: the picture stands still from the playhead** to the clip's
+  end ("Picture stands still from the playhead" in a clip's menu). The
+  clip is cut at the playhead and the part after it shows the picture
+  under the playhead for its whole length; a pause sign marks it in its
+  top right corner. Its edges can be pulled to any length, past what the
+  take has. The sound of the take is not cut and plays on. On a part
+  that stands still, Shift + S makes it move again (from that picture
+  on); on a clip's first frame the whole clip stands. The same as a
+  checkbox in the Clip panel: "Picture stands still". Nothing else
+  moves, so what follows stays in time with the song; to hold a picture
+  and then go on, split after the still part and switch it off there.

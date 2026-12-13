@@ -418,6 +418,21 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_that_stands_still_shows_the_picture_it_begins_on() {
+        let plain = cut(None);
+        let seq = plain.sequences[0].id;
+        // The second clip (from frame 100, source from 50), fast and blending, then held.
+        let clip = plain.sequences[0].tracks[0].clips.at(100).unwrap();
+        let held = ClipProps { hold: true, speed: (3, 1), blend: true, ..ClipProps::default() };
+        let op = Op::SetClipProps { seq, track: TRACK, clip: clip.id, props: Some(Box::new(held)) };
+        let (still, _) = apply(&plain, &op).unwrap();
+        for frame in [100, 101, 150, 199] {
+            assert_eq!(sources(&still, frame), [(2, 50)], "at {frame}");
+        }
+        assert_eq!(sources(&plain, 150), [(2, 100)]);
+    }
+
+    #[test]
     fn a_whip_shows_one_picture_per_frame_and_moves_it() {
         let plain = cut(None);
         let whip = cut(Some(Transition::default()));

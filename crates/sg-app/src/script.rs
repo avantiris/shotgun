@@ -103,6 +103,7 @@ fn parse_step(text: &str) -> anyhow::Result<Step> {
         "lut" => Step::Dev(DevStep::Lut(need()?)),
         "transition" => Step::Dev(DevStep::Act(Action::Transition)),
         "blackout" => Step::Dev(DevStep::Act(Action::Blackout)),
+        "freeze" => Step::Dev(DevStep::Act(Action::Freeze)),
         "song" => Step::Dev(DevStep::Song),
         "cutstobeats" => Step::Dev(DevStep::Programme(true)),
         "whipall" => Step::Dev(DevStep::Programme(false)),

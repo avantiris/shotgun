@@ -52,6 +52,8 @@ pub enum Action {
     Transition,
     /// The same with a dip to black.
     Blackout,
+    /// The picture stands still from the playhead to the clip's end.
+    Freeze,
     /// Move the selected clips by this many frames (in the piano roll:
     /// the selected notes by a sixteenth, or by a beat for ten).
     Nudge(i8),
@@ -166,6 +168,7 @@ pub const KEYMAP: &[Binding] = &[
     bind(Scope::Editor, false, true, Key::J, Action::ToggleMatch),
     bind(Scope::Editor, false, false, Key::B, Action::Transition),
     bind(Scope::Editor, false, true, Key::B, Action::Blackout),
+    bind(Scope::Editor, false, true, Key::S, Action::Freeze),
     bind(Scope::Editor, false, false, Key::Num1, Action::Angle(1)),
     bind(Scope::Editor, false, false, Key::Num2, Action::Angle(2)),
     bind(Scope::Editor, false, false, Key::Num3, Action::Angle(3)),
@@ -345,10 +348,32 @@ pub fn with_changes(text: &str, file: &str) -> Changed {
     Changed { bindings, problems, file: file.to_owned() }
 }
 
+/// Keys that mean something in a text field together with Ctrl: select
+/// all, copy, cut, paste, undo and redo (both caps, whichever the layout
+/// has there), word-wise movement and deletion.
+const TEXT_KEYS: [Key; 14] = [
+    Key::A,
+    Key::C,
+    Key::X,
+    Key::V,
+    Key::Z,
+    Key::Y,
+    Key::ArrowLeft,
+    Key::ArrowRight,
+    Key::ArrowUp,
+    Key::ArrowDown,
+    Key::Home,
+    Key::End,
+    Key::Backspace,
+    Key::Delete,
+];
+
 /// The action bound to a key press. While a text field has focus, keys
-/// without Ctrl belong to the text (except Escape).
+/// without Ctrl belong to the text (except Escape), and so do the keys
+/// that every text field knows with Ctrl (feedback F21.2: Ctrl+A selected
+/// the clips of the timeline, not the text being typed).
 pub fn lookup(screen: Scope, typing: bool, key: Key, mods: Modifiers) -> Option<Action> {
-    if mods.alt || (typing && !mods.ctrl && key != Key::Escape) {
+    if mods.alt || (typing && key != Key::Escape && (!mods.ctrl || TEXT_KEYS.contains(&key))) {
         return None;
     }
     active()
@@ -357,8 +382,6 @@ pub fn lookup(screen: Scope, typing: bool, key: Key, mods: Modifiers) -> Option<
             (b.scope == Scope::Any || b.scope == screen) && b.key == key && b.ctrl == mods.ctrl && b.shift == mods.shift
         })
         .map(|b| b.action)
-        // In a text field Ctrl+C, X and V belong to the text, as everywhere.
-        .filter(|action| !(typing && matches!(action, Action::Paste | Action::Copy | Action::Cut)))
 }
 
 /// Removes bound key presses from this frame's input and returns their
@@ -419,6 +442,9 @@ pub fn describe(action: Action) -> Option<(&'static str, &'static str)> {
         Action::Transition => ("Making", "whip-pan on the cuts of the selected clips (again: remove it)"),
         Action::Blackout => {
             ("Making", "black between the selected clips: a hard cut to black and back (again: remove it)")
+        }
+        Action::Freeze => {
+            ("Making", "the picture stands still from the playhead to the clip's end (on a still part: it moves again)")
         }
         Action::KeyframeSet => ("Making", "keyframe for the selected clip at the playhead"),
         Action::KeyframeRemove => ("Making", "remove that keyframe"),
@@ -508,6 +534,20 @@ mod tests {
 
     const CTRL: Modifiers = Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
     const SHIFT: Modifiers = Modifiers { alt: false, ctrl: false, shift: true, mac_cmd: false, command: false };
+
+    #[test]
+    fn in_a_text_field_the_keys_of_text_belong_to_the_text() {
+        // Ctrl+A selects the clips, but the text while typing; so undo, copy and paste.
+        assert_eq!(lookup(Scope::Editor, false, Key::A, CTRL), Some(Action::SelectAll));
+        for key in [Key::A, Key::C, Key::X, Key::V, Key::Y, Key::Z] {
+            assert_eq!(lookup(Scope::Editor, true, key, CTRL), None, "{key:?}");
+        }
+        // What means nothing to text still works from a field, and Escape leaves it.
+        assert_eq!(lookup(Scope::Editor, true, Key::S, CTRL), Some(Action::Checkpoint));
+        assert_eq!(lookup(Scope::Library, true, Key::N, CTRL), Some(Action::NewProject));
+        assert_eq!(lookup(Scope::Editor, true, Key::Escape, Modifiers::NONE), Some(Action::Cancel));
+        assert_eq!(lookup(Scope::Editor, true, Key::S, Modifiers::NONE), None);
+    }
 
     #[test]
     fn swiss_y_is_undo() {
