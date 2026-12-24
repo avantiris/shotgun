@@ -17,11 +17,9 @@ spikes: `docs/DECISIONS.md`.
   it with any file server, e.g. `python3 -m http.server -d site`.
 - `.github/workflows/website.yml` publishes it to
   <https://avantiris.github.io/shotgun> when `site/` changes on `main`.
-  This needs the repository's Pages setting on "GitHub Actions".
-  Open on 2026-12-24: it is on "Deploy from a branch", so GitHub's own
-  "pages build and deployment" puts the rendered README over the website
-  after every push. Next: an owner changes the source, then the "Website"
-  workflow has to run once more.
+  This needs the repository's Pages setting on "GitHub Actions",
+  as it is. With "Deploy from a branch" GitHub puts the rendered README over
+  the website after every push.
 - `scripts/check-site.sh` holds it to the repository: the file name it
   downloads, the packages it names, its links and its icon.
 - `site/editor.png` is a picture of the packaged program (`shot:` step).
