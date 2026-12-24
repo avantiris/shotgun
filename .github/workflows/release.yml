@@ -1,13 +1,18 @@
 # A release for every push to main whose commits call for one
 # (scripts/next-version.sh: fix -> patch, feat -> minor, breaking -> major).
 # It builds the AppImage with Nix, tags the commit it built as v<version>
-# and puts the file on the release.
+# and puts the file on the release. What stays the same between releases is
+# kept in the Actions cache (docs/DECISIONS.md, "Release build").
 name: Release
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+  # GitHub drops a cache nobody asked for in seven days. This run asks for
+  # it (and makes it again if it is gone); it never releases anything.
+  schedule:
+    - cron: "17 3 */5 * *"
 
 permissions:
   contents: write
@@ -16,6 +21,12 @@ permissions:
 concurrency:
   group: release
   cancel-in-progress: false
+
+env:
+  # The name has no version in it: the website and scripts link to
+  # releases/latest/download/<this name>.
+  ASSET: shotgun-x86_64.AppImage
+  KEPT: /home/runner/kept-builds
 
 jobs:
   release:
@@ -29,16 +40,48 @@ jobs:
       - name: Version of this release
         id: version
         run: |
-          next=$(bash scripts/next-version.sh)
+          next=
+          if [ "$GITHUB_EVENT_NAME" != schedule ]; then next=$(bash scripts/next-version.sh); fi
           echo "next=$next" >> "$GITHUB_OUTPUT"
           echo "next release: ${next:-none}"
+          if [ -n "$next" ] || [ "$GITHUB_EVENT_NAME" != push ]; then echo "build=yes" >> "$GITHUB_OUTPUT"; fi
 
+      # Beside the build, which does not have to wait for it.
       - name: Free disk space
-        if: steps.version.outputs.next != ''
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        if: steps.version.outputs.build
+        run: nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
 
       - uses: cachix/install-nix-action@v31
-        if: steps.version.outputs.next != ''
+        if: steps.version.outputs.build
+
+      # (The key is what the builds are made from, not the version: see
+      # `release-inputs` in flake.nix.)
+      - name: What the build can take over
+        id: inputs
+        if: steps.version.outputs.build
+        run: echo "key=release-inputs-$(basename "$(nix eval --raw .#release-inputs.drvPath)" .drv)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the kept builds
+        id: kept
+        if: steps.version.outputs.build
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.KEPT }}
+          key: ${{ steps.inputs.outputs.key }}
+
+      - name: Make the kept builds
+        if: steps.version.outputs.build && steps.kept.outputs.cache-hit != 'true'
+        run: |
+          nix build .#release-inputs --out-link inputs --print-build-logs
+          nix copy --to "file://$KEPT?compression=zstd&parallel-compression=true" ./inputs
+
+      # Before the release itself: they are good even if that fails.
+      - name: Keep them
+        if: steps.version.outputs.build && steps.kept.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.KEPT }}
+          key: ${{ steps.inputs.outputs.key }}
 
       - name: Build the AppImage
         if: steps.version.outputs.next != ''
@@ -46,9 +89,23 @@ jobs:
           VERSION: ${{ steps.version.outputs.next }}
         run: |
           bash scripts/set-version.sh "$VERSION"
-          nix build .#appimage --print-build-logs
-          cp -L result "shotgun-$VERSION-x86_64.AppImage"
-          chmod 755 "shotgun-$VERSION-x86_64.AppImage"
+          nix build .#appimage --print-build-logs \
+            --option extra-substituters "file://$KEPT?trusted=true&priority=10"
+          install -m 755 "$(readlink -f result)" "$ASSET"
+          ls -l "$ASSET"
+
+      # The file has to start where there is no Nix. This machine has one by
+      # now, a plain Ubuntu in a container has not. (Mounting needs
+      # --privileged; a container has no FUSE, so the file unpacks itself.)
+      - name: Start the AppImage without Nix
+        if: steps.version.outputs.next != ''
+        env:
+          VERSION: ${{ steps.version.outputs.next }}
+        run: |
+          said=$(docker run --rm --privileged -e APPIMAGE_EXTRACT_AND_RUN=1 \
+            -v "$PWD/$ASSET:/$ASSET:ro" ubuntu:24.04 "/$ASSET" --version)
+          echo "$said"
+          [ "$said" = "shotgun $VERSION" ]
 
       # Only after the build: a build that fails leaves no tag behind.
       - name: Tag
@@ -71,5 +128,5 @@ jobs:
           VERSION: ${{ steps.version.outputs.next }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VERSION" "shotgun-$VERSION-x86_64.AppImage" \
+          gh release create "v$VERSION" "$ASSET" \
             --title "Shotgun $VERSION" --generate-notes --verify-tag

@@ -30,8 +30,8 @@
       # program and the dev shell both bring it along.
       version = (pkgs.lib.importTOML ./Cargo.toml).workspace.package.version;
 
-      runtimeTools = baseTools ++ musicTools;
-      baseTools = with pkgs; [
+      runtimeTools = baseToolsWith { inherit (pkgs) ffmpeg-full yt-dlp gifski git; } ++ musicTools;
+      baseToolsWith = { ffmpeg-full, yt-dlp, gifski, git }: with pkgs; [
         ffmpeg-full # ffmpeg, ffprobe: import, proxies, export
         yt-dlp # links
         gifski # GIF export
@@ -44,6 +44,30 @@
         sgMatte # "Cut out the person"
         sgSky # "Remove the sky"
       ];
+
+      # What the AppImage has instead (docs/DECISIONS.md, "Release build"): ffmpeg-full
+      # brings 1.6 GB along, desktop toolkits and speech voices among them.
+      # This is the headless ffmpeg, which has every codec and filter the
+      # program names, except the one for a sound's pitch.
+      portableFfmpeg = (pkgs.ffmpeg-headless.override {
+        withRubberband = true;
+        withHtmlDoc = false;
+        withManPages = false;
+        withPodDoc = false;
+        withTxtDoc = false;
+      }).overrideAttrs { doCheck = false; };
+      portableTools = baseToolsWith {
+        ffmpeg-full = portableFfmpeg;
+        git = pkgs.gitMinimal; # (without the commands written in Perl and Python)
+        inherit (pkgs) yt-dlp;
+        gifski = portableGifski;
+      };
+      # It is given frames through a pipe and never opens a video itself.
+      portableGifski = pkgs.gifski.overrideAttrs {
+        buildInputs = [ ];
+        cargoBuildFeatures = [ ];
+        doCheck = false;
+      };
 
       # Cutting a person out of a video (docs/spikes/s8-matte.md): Robust
       # Video Matting on onnxruntime, as a program of its own so that the
@@ -151,7 +175,8 @@
       # The program as built, with its launcher entry and icons, but without
       # the tools it runs: those are put around it below, so that the two
       # variants share one build.
-      unwrapped = pkgs.rustPlatform.buildRustPackage {
+      unwrapped = unwrappedWith { ffmpeg = pkgs.ffmpeg-full; };
+      unwrappedWith = { ffmpeg }: pkgs.rustPlatform.buildRustPackage (cargoBuild { inherit ffmpeg; } // {
         pname = "shotgun";
         inherit version;
         src = pkgs.lib.cleanSourceWith {
@@ -163,25 +188,9 @@
             in pkgs.lib.any (prefix: pkgs.lib.hasPrefix prefix rel) [ "Cargo." "crates" "assets" ".cargo" ];
         };
         cargoLock.lockFile = ./Cargo.lock;
-        # The program, and the process its plugins run in (found beside it).
-        cargoBuildFlags = [ "-p" "sg-app" "-p" "sg-plug" ];
-        # The tests want media, a GPU and a sound server; they run in the dev shell.
-        doCheck = false;
-        nativeBuildInputs = with pkgs; [ pkg-config clang mold copyDesktopItems resvg ];
-        buildInputs = with pkgs; [
-          ffmpeg-full
-          pipewire
-          alsa-lib
-          libva
-          libdrm
-          wayland
-          libxkbcommon
-          vulkan-loader
-          vulkan-headers
-          fontconfig
-          freetype
-        ];
-        LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+        preBuild = ''
+          tar --zstd -xf ${cargoDependenciesWith { inherit ffmpeg; }}/target.tar.zst
+        '';
         # The entry in the desktop's launcher. Its file name is the window's
         # app id, which is how a Wayland desktop finds a window's icon.
         desktopItems = [
@@ -211,14 +220,93 @@
           platforms = [ system ];
           mainProgram = "shotgun";
         };
+      });
+
+      # How cargo is run, the same for the program and for its dependencies:
+      # cargo only takes over what was built with the same flags and tools.
+      cargoBuild = { ffmpeg }: {
+        # The program, and the process its plugins run in (found beside it).
+        cargoBuildFlags = [ "-p" "sg-app" "-p" "sg-plug" ];
+        # The tests want media, a GPU and a sound server; they run in the dev shell.
+        doCheck = false;
+        nativeBuildInputs = with pkgs; [ pkg-config clang mold copyDesktopItems resvg zstd ];
+        buildInputs = with pkgs; [
+          ffmpeg
+          pipewire
+          alsa-lib
+          libva
+          libdrm
+          wayland
+          libxkbcommon
+          vulkan-loader
+          vulkan-headers
+          fontconfig
+          freetype
+        ];
+        LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
       };
+
+      # The crates the program depends on, compiled: cargo's target directory
+      # after building the workspace with nothing in its own crates. It stays
+      # the same until a dependency changes, so a release compiles only the
+      # program (docs/DECISIONS.md, "Release build").
+      cargoDependenciesWith = { ffmpeg }:
+        let
+          # The workspace's own version changes with every release and must not
+          # count here. It also keeps cargo from taking the empty crates for
+          # the real ones, which have another version.
+          own = ''version = "${version}"'';
+          none = ''version = "0.0.0"'';
+          lock = pkgs.lib.concatStringsSep "[[package]]" (map
+            (entry:
+              if pkgs.lib.hasInfix "\nsource = " entry then entry
+              else builtins.replaceStrings [ own ] [ none ] entry)
+            (pkgs.lib.splitString "[[package]]" (builtins.readFile ./Cargo.lock)));
+          manifest = builtins.replaceStrings [ "[workspace.package]\n${own}" ] [ "[workspace.package]\n${none}" ]
+            (builtins.readFile ./Cargo.toml);
+          crates = builtins.attrNames (builtins.readDir ./crates);
+          # A manifest names its program's file, or cargo finds src/main.rs or
+          # src/lib.rs: whichever of them a crate has, it has here, empty.
+          sources = [ "src/lib.rs" "src/main.rs" "src/bin/shotgun-plugin/main.rs" ];
+          has = crate: file: builtins.pathExists (./crates + "/${crate}/${file}");
+          empty = crate: pkgs.lib.concatMapStringsSep "\n"
+            (file: ''
+              install -D ${pkgs.writeText "empty.rs" (if file == "src/lib.rs" then "" else "fn main() {}\n")} "$out/crates/${crate}/${file}"
+            '')
+            (builtins.filter (has crate) sources);
+        in
+        assert pkgs.lib.hasInfix none manifest;
+        pkgs.rustPlatform.buildRustPackage (cargoBuild { inherit ffmpeg; } // {
+          pname = "shotgun-dependencies";
+          version = "0";
+          # Named as the program's source is: cargo's files hold the path.
+          src = pkgs.runCommand "source" { } ''
+            mkdir -p $out
+            cp ${pkgs.writeText "Cargo.toml" manifest} $out/Cargo.toml
+            cp ${pkgs.writeText "Cargo.lock" lock} $out/Cargo.lock
+            cp -r ${./.cargo} $out/.cargo
+            ${pkgs.lib.concatMapStringsSep "\n"
+              (crate: ''
+                install -D ${./crates + "/${crate}/Cargo.toml"} $out/crates/${crate}/Cargo.toml
+                ${empty crate}
+              '')
+              crates}
+          '';
+          cargoLock.lockFileContents = lock;
+          installPhase = ''
+            mkdir $out
+            tar --zstd -cf $out/target.tar.zst target
+          '';
+          # An archive: nothing to strip, patch or look through.
+          dontFixup = true;
+        });
 
       # The program with the tools it runs. `tools` is what it finds on its
       # PATH; `wrap` is added to the start script.
-      shotgunWith = { tools, wrap ? "" }: pkgs.symlinkJoin {
+      shotgunWith = { program ? unwrapped, tools, wrap ? "" }: pkgs.symlinkJoin {
         pname = "shotgun";
         inherit version;
-        paths = [ unwrapped ];
+        paths = [ program ];
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postBuild = ''
           # (What the library path was before: plugins are started with that one.)
@@ -229,12 +317,13 @@
             --prefix PATH : ${pkgs.lib.makeBinPath tools} \
             --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs}
         '';
-        inherit (unwrapped) meta;
+        inherit (program) meta;
       };
 
       shotgun = shotgunWith { tools = runtimeTools; };
 
       # For the AppImage, which also runs where there is no Nix:
+      # - with a smaller ffmpeg (`portableFfmpeg`);
       # - without Wine and the bridge for Windows plugins (they would have
       #   to be built for an hour and make the file three times as large);
       # - with Mesa's graphics drivers, used only where the system has none
@@ -242,9 +331,22 @@
       #   own drivers are built against another C library. Nvidia's driver
       #   is not in Mesa: such a machine needs Nix and `nix run` instead.
       portable = shotgunWith {
-        tools = baseTools;
+        program = unwrappedWith { ffmpeg = portableFfmpeg; };
+        tools = portableTools;
         wrap = ''--run 'if [ ! -e /run/opengl-driver ]; then export XDG_DATA_DIRS="''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:${pkgs.mesa}/share"; export LIBVA_DRIVERS_PATH="''${LIBVA_DRIVERS_PATH:-${pkgs.mesa}/lib/dri}"; fi' '';
       };
+
+      # What an AppImage starts: it puts the file's /nix/store where the
+      # program expects it. nix-appimage's own mounts the wrong folder when
+      # the system has no /nix/store, so no AppImage up to 0.5.0 started
+      # without Nix installed ("cannot exec ...: No such file or directory").
+      # The release workflow starts the file on such a system.
+      appRun = nix-appimage.inputs.nixpkgs.legacyPackages.${system}.pkgsStatic.runCommandCC "AppRun" { } ''
+        mkdir -p $out/mountroot
+        substitute ${nix-appimage}/appruns/userns-chroot/main.c main.c \
+          --replace-fail 'nix_from = strprintf("%s/nix", appdir)' 'nix_from = strprintf("%s/nix/store", appdir)'
+        $CC main.c -o $out/AppRun
+      '';
     in
     {
       # `nix build`, `nix run`, or put `packages.x86_64-linux.default` into
@@ -255,9 +357,21 @@
         # `nix build .#appimage`: one file that runs without installing.
         appimage = nix-appimage.lib.${system}.mkAppImage {
           program = "${portable}/bin/shotgun";
+          apprun = appRun;
           pname = "shotgun-${version}-x86_64";
           squashfsArgs = [ "-comp" "zstd" "-Xcompression-level" "15" ];
         };
+        # What the AppImage is made of that no public cache has and that stays
+        # the same from release to release: the release workflow keeps it.
+        release-inputs = pkgs.linkFarmFromDrvs "shotgun-release-inputs" [
+          portableFfmpeg
+          portableGifski
+          sgFonts
+          (cargoDependenciesWith { ffmpeg = portableFfmpeg; })
+          (cargoDependenciesWith { ffmpeg = portableFfmpeg; }).cargoDeps
+          nix-appimage.appimage-runtimes.${system}.appimage-type2-runtime
+          appRun
+        ];
       };
 
       apps.${system}.default = {
