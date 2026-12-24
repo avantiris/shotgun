@@ -1,5 +1,6 @@
 # Publishes site/ as https://avantiris.github.io/shotgun when it changes.
-# (The repository's Pages setting has to be "GitHub Actions", once.)
+# (It needs the repository's Pages setting on "GitHub Actions", as it is
+# since 2026-12-24; without it, "configure-pages" fails.)
 name: Website
 
 on:

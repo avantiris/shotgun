@@ -17,10 +17,8 @@ spikes: `docs/DECISIONS.md`.
   it with any file server, e.g. `python3 -m http.server -d site`.
 - `.github/workflows/website.yml` publishes it to
   <https://avantiris.github.io/shotgun> when `site/` changes on `main`.
-  The repository's Pages setting has to be "GitHub Actions"; an owner sets
-  that once by hand. Open on 2026-12-24: the setting is still off, so the
-  workflow stops at "configure-pages" and the page is not online. Next: the
-  owner sets it and runs the "Website" workflow again.
+  This needs the repository's Pages setting on "GitHub Actions" (an owner
+  set it on 2026-12-24).
 - `scripts/check-site.sh` holds it to the repository: the file name it
   downloads, the packages it names, its links and its icon.
 - `site/editor.png` is a picture of the packaged program (`shot:` step).
