@@ -9,9 +9,11 @@ Linux on x86-64 with Wayland, Vulkan and PipeWire.
 
 ## Get it
 
-- **AppImage**: download `shotgun-<version>-x86_64.AppImage` from the
-  [releases](https://github.com/avantiris/shotgun/releases/latest), make
-  it executable, run it. For AMD and Intel graphics; with
+Step by step on the [website](https://avantiris.github.io/shotgun). In short:
+
+- **AppImage**: download
+  [`shotgun-x86_64.AppImage`](https://github.com/avantiris/shotgun/releases/latest/download/shotgun-x86_64.AppImage),
+  make it executable, run it. For AMD and Intel graphics; with
   Nvidia's driver use Nix.
 - **Nix**: `nix run github:avantiris/shotgun`, or add
   `packages.x86_64-linux.default` of this flake to your profile (launcher

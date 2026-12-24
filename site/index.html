@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shotgun: video editor and DAW for Linux</title>
+<meta name="description" content="A video editor and music workstation in one program for Linux. Install it on NixOS or as an AppImage.">
+<meta property="og:title" content="Shotgun">
+<meta property="og:description" content="A video editor and music workstation in one program for Linux.">
+<meta property="og:image" content="https://avantiris.github.io/shotgun/editor.png">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <a class="name" href="#top"><img src="icon.svg" width="32" height="32" alt="">Shotgun</a>
+  <nav>
+    <a href="#nixos">NixOS</a>
+    <a href="#appimage">AppImage</a>
+    <a href="https://github.com/avantiris/shotgun">GitHub</a>
+  </nav>
+</header>
+
+<main id="top">
+  <section class="intro">
+    <h1>Cut the video and make the music in one timeline.</h1>
+    <p>Shotgun is a video editor and DAW for Linux. Everything is drawn on the graphics card, and every project is a plain folder under git.</p>
+    <p class="actions">
+      <a class="button first" href="#nixos">Add to NixOS</a>
+      <a class="button" href="https://github.com/avantiris/shotgun/releases/latest/download/shotgun-x86_64.AppImage">Download AppImage</a>
+    </p>
+  </section>
+
+  <img class="shot" src="editor.png" width="1600" height="900" alt="The Shotgun editor: assets on the left, the picture in the middle, the timeline below.">
+
+  <section class="part" id="needs">
+    <h2>What it needs</h2>
+    <div>
+      <p>Linux on x86-64, a Wayland desktop, a graphics card with Vulkan, and PipeWire for sound.</p>
+      <p>With Nvidia's own driver, install it through Nix. The AppImage brings drivers for AMD and Intel only.</p>
+    </div>
+  </section>
+
+  <section class="part" id="nixos">
+    <h2>NixOS</h2>
+    <div>
+      <p>Add the flake to your inputs and the package to your system:</p>
+      <figure>
+        <figcaption>flake.nix</figcaption>
+<pre id="nixos-flake"><code>{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    shotgun.url = "github:avantiris/shotgun";
+  };
+
+  outputs = { nixpkgs, shotgun, ... }: {
+    nixosConfigurations.my-machine = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        ./configuration.nix
+        {
+          environment.systemPackages = [
+            shotgun.packages.x86_64-linux.default
+          ];
+        }
+      ];
+    };
+  };
+}</code></pre>
+      </figure>
+      <p>Then rebuild, with your machine's name:</p>
+      <figure><pre><code>sudo nixos-rebuild switch --flake .#my-machine</code></pre></figure>
+      <p>Shotgun is then in your launcher, with every tool it uses. The first build takes a while: Nix compiles Shotgun and its bridge for Windows plugins on your machine.</p>
+      <p>To update later, run this and rebuild:</p>
+      <figure><pre><code>nix flake update shotgun</code></pre></figure>
+    </div>
+  </section>
+
+  <section class="part" id="nix">
+    <h2>Nix on another system</h2>
+    <div>
+      <p>Try it without installing:</p>
+      <figure><pre><code>nix run github:avantiris/shotgun</code></pre></figure>
+      <p>Or keep it in your profile:</p>
+      <figure><pre><code>nix profile install github:avantiris/shotgun</code></pre></figure>
+      <p>Both need flakes. If Nix says they are disabled, add <code>experimental-features = nix-command flakes</code> to <code>~/.config/nix/nix.conf</code>.</p>
+    </div>
+  </section>
+
+  <section class="part" id="appimage">
+    <h2>AppImage</h2>
+    <div>
+      <p>One file for AMD and Intel graphics, with nothing to install. Windows plugins such as Kontakt work only in the Nix package.</p>
+      <figure>
+<pre id="appimage-commands"><code>curl -LO https://github.com/avantiris/shotgun/releases/latest/download/shotgun-x86_64.AppImage
+chmod +x shotgun-x86_64.AppImage
+./shotgun-x86_64.AppImage</code></pre>
+      </figure>
+      <p>Ubuntu 24.04 and later block the kind of sandbox the file starts in. If it stops with a permission error, allow it until the next restart:</p>
+      <figure><pre id="ubuntu"><code>sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0</code></pre></figure>
+      <p>This turns the restriction off for every program, not only Shotgun.</p>
+      <p>Older versions are on the <a href="https://github.com/avantiris/shotgun/releases">releases page</a>. Up to 0.5.0 they start only where Nix is installed.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p>Free software under the <a href="https://github.com/avantiris/shotgun/blob/main/LICENSE">AGPL 3.0</a>. Copyright 2026 Avantiris Association.</p>
+</footer>
+
+<script>
+// A copy button on every block of code; without scripts the page just has none.
+for (const figure of document.querySelectorAll("figure")) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Copy";
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(figure.querySelector("code").textContent);
+      button.textContent = "Copied";
+    } catch {
+      button.textContent = "Copy failed";
+    }
+    setTimeout(() => { button.textContent = "Copy"; }, 1500);
+  });
+  figure.append(button);
+}
+</script>
+</body>
+</html>
