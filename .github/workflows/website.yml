@@ -1,6 +1,6 @@
 # Publishes site/ as https://avantiris.github.io/shotgun when it changes.
-# (It needs the repository's Pages setting on "GitHub Actions", as it is
-# since 2026-12-24; without it, "configure-pages" fails.)
+# (The repository's Pages source has to be "GitHub Actions". With "Deploy
+# from a branch" GitHub puts the rendered README over what this publishes.)
 name: Website
 
 on:
